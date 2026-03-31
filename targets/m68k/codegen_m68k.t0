@@ -1,0 +1,1093 @@
+// codegen_m68k.t0
+// Code generator for Motorola 68k targeting Mac OS 8.
+// Reads an IrBlock and emits motorola-syntax assembly to a CgOut buffer.
+//
+// Depends on: symbol_table.t0, ir.t0
+//
+// Target: Motorola 68000/68020/68030/68040 running Mac OS 8
+//         Also runs under 68k emulation on PowerPC Macs (transparent).
+//
+// ISA fundamentals:
+//   - Two register files: D0-D7 (data) and A0-A7 (address)
+//   - All instructions carry a size suffix: .B (byte), .W (word=16), .L (long=32)
+//   - Source operand LEFT, destination operand RIGHT (opposite of Intel)
+//   - Immediate values prefixed with #: MOVE.L #42,D0
+//   - Big-endian byte order
+//   - Stack: pre-decrement push MOVE.L D0,-(A7), post-increment pop MOVE.L (A7)+,D0
+//   - LINK/UNLK for function frame setup/teardown
+//
+// Register allocation:
+//   Working data regs:    D0 D1 D2 D3 D4 D5  (6 slots)
+//   Working address regs: A0 A1               (2 slots, for pointer values)
+//   Reserved:
+//     D6, D7  — callee-saved scratch (not in allocator pool)
+//     A2-A4   — callee-saved (not in pool; could expand later)
+//     A5      — Mac OS application global base — MUST NEVER be touched
+//     A6      — frame pointer (FP), set by LINK instruction
+//     A7      — stack pointer (SP)
+//
+// Calling convention (C-style, not Mac Pascal):
+//   Args 1-4:   D0, D1, D2, D3  (left to right, data values)
+//   Pointer args: A0, A1        (for *const/*mut arguments)
+//   Args 5+:    pushed right-to-left onto stack; caller cleans
+//   Return:     D0 (integers/bool), A0 (pointers)
+//   Callee-saves: D3-D7, A2-A6
+//   Frame:      LINK A6,#-framesize / UNLK A6
+//
+// Output: Motorola syntax NASM-compatible assembly.
+// Assemble: vasmm68k_mot -Felf -o out.o input.asm
+//           or: m68k-linux-gnu-as -o out.o input.asm
+
+// ── Register identifiers ──────────────────────────────────
+// We use a unified pool of 8 logical registers.
+// The first 6 (D0-D5) are data registers.
+// The last 2 (A0-A1) are address registers for pointer values.
+
+const REG_D0:   u8 = 0;
+const REG_D1:   u8 = 1;
+const REG_D2:   u8 = 2;
+const REG_D3:   u8 = 3;
+const REG_D4:   u8 = 4;
+const REG_D5:   u8 = 5;
+const REG_A0:   u8 = 6;   // used for pointer values
+const REG_A1:   u8 = 7;   // used for pointer values
+const REG_A6:   u8 = 8;   // frame pointer — never allocated
+const REG_A7:   u8 = 9;   // stack pointer — never allocated
+const REG_NONE: u8 = 0xFF;
+
+const NWORK_REGS:  u8 = 8;   // D0-D5, A0-A1
+const NDATA_REGS:  u8 = 6;   // D0-D5
+const NADDR_REGS:  u8 = 2;   // A0-A1
+
+// ── Register allocator ────────────────────────────────────
+// Extended to 8 working registers (6 data + 2 address).
+// Pointer-typed IR values are steered toward A0/A1.
+// Integer-typed values go to D0-D5.
+
+const RA_EMPTY: u8 = 0xFF;
+
+struct RegAlloc {
+    val_to_reg: [u8; 256],
+    reg_to_val: [u8; 8],    // slots 0-5 = D0-D5, slots 6-7 = A0-A1
+    spill_base:  u16,
+    spill_count: u8,
+    age:         [u8; 8],
+    age_counter: u8,
+}
+
+fn ra_init(ra: *mut RegAlloc, frame_size: u16) {
+    let mut i: u16 = 0;
+    loop {
+        if i >= 256 { break; }
+        (*ra).val_to_reg[i as u32] = REG_NONE;
+        i += 1;
+    }
+    let mut j: u8 = 0;
+    loop {
+        if j >= NWORK_REGS { break; }
+        (*ra).reg_to_val[j as u32] = RA_EMPTY;
+        (*ra).age[j as u32]        = 0;
+        j += 1;
+    }
+    (*ra).spill_base  = frame_size;
+    (*ra).spill_count = 0;
+    (*ra).age_counter = 0;
+}
+
+fn ra_is_addr_reg(reg: u8) -> bool {
+    return (reg == REG_A0) | (reg == REG_A1);
+}
+
+fn ra_is_data_reg(reg: u8) -> bool {
+    return (reg >= REG_D0) & (reg <= REG_D5);
+}
+
+fn ra_find_free_data(ra: *const RegAlloc) -> u8 {
+    let mut i: u8 = REG_D0;
+    loop {
+        if i > REG_D5 { break; }
+        if (*ra).reg_to_val[i as u32] == RA_EMPTY { return i; }
+        i += 1;
+    }
+    return REG_NONE;
+}
+
+fn ra_find_free_addr(ra: *const RegAlloc) -> u8 {
+    if (*ra).reg_to_val[REG_A0 as u32] == RA_EMPTY { return REG_A0; }
+    if (*ra).reg_to_val[REG_A1 as u32] == RA_EMPTY { return REG_A1; }
+    return REG_NONE;
+}
+
+fn ra_find_oldest_data(ra: *const RegAlloc) -> u8 {
+    let mut oldest_reg: u8 = REG_D0;
+    let mut oldest_age: u8 = (*ra).age[REG_D0 as u32];
+    let mut i: u8 = REG_D1;
+    loop {
+        if i > REG_D5 { break; }
+        if (*ra).age[i as u32] < oldest_age {
+            oldest_age = (*ra).age[i as u32];
+            oldest_reg = i;
+        }
+        i += 1;
+    }
+    return oldest_reg;
+}
+
+fn ra_find_oldest_addr(ra: *const RegAlloc) -> u8 {
+    if (*ra).age[REG_A0 as u32] <= (*ra).age[REG_A1 as u32] {
+        return REG_A0;
+    }
+    return REG_A1;
+}
+
+fn ra_touch(ra: *mut RegAlloc, reg: u8) {
+    (*ra).age_counter += 1;
+    (*ra).age[reg as u32] = (*ra).age_counter;
+}
+
+fn ra_alloc_typed(ra: *mut RegAlloc, val: u8, want_addr: bool) -> u8 {
+    // Steer pointer values to address registers, integers to data registers
+    let reg: u8 = if want_addr {
+        let free: u8 = ra_find_free_addr(ra);
+        if free != REG_NONE { free } else { ra_find_oldest_addr(ra) }
+    } else {
+        let free: u8 = ra_find_free_data(ra);
+        if free != REG_NONE { free } else { ra_find_oldest_data(ra) }
+    };
+
+    let prev_val: u8 = (*ra).reg_to_val[reg as u32];
+    if prev_val != RA_EMPTY {
+        (*ra).val_to_reg[prev_val as u32] = REG_NONE;
+    }
+    (*ra).reg_to_val[reg as u32] = val;
+    (*ra).val_to_reg[val as u32] = reg;
+    ra_touch(ra, reg);
+    return reg;
+}
+
+fn ra_get(ra: *mut RegAlloc, val: u8) -> u8 {
+    let reg: u8 = (*ra).val_to_reg[val as u32];
+    if reg != REG_NONE { ra_touch(ra, reg); }
+    return reg;
+}
+
+fn ra_free_val(ra: *mut RegAlloc, val: u8) {
+    let reg: u8 = (*ra).val_to_reg[val as u32];
+    if reg != REG_NONE {
+        (*ra).reg_to_val[reg as u32] = RA_EMPTY;
+        (*ra).val_to_reg[val as u32] = REG_NONE;
+    }
+}
+
+fn type_wants_addr_reg(type_id: u8) -> bool {
+    return is_pointer_type(type_id);
+}
+
+// ── Output buffer ─────────────────────────────────────────
+
+const CG_BUF_SIZE: u16 = 0x4000;
+
+struct CgOut {
+    buf:   [u8; 0x4000],
+    pos:   u16,
+    error: u8,
+}
+
+fn cg_out_init(out: *mut CgOut) {
+    (*out).pos   = 0;
+    (*out).error = 0;
+}
+
+fn cg_write_byte(out: *mut CgOut, b: u8) {
+    if (*out).pos >= CG_BUF_SIZE { (*out).error = 1; return; }
+    (*out).buf[(*out).pos as u32] = b;
+    (*out).pos += 1;
+}
+
+fn cg_write_str(out: *mut CgOut, s: *const u8) {
+    let mut i: u32 = 0;
+    loop {
+        let c: u8 = s[i];
+        if c == 0 { break; }
+        cg_write_byte(out, c);
+        i += 1;
+    }
+}
+
+fn cg_nl(out: *mut CgOut) { cg_write_byte(out, 0x0A); }
+
+fn cg_write_u8_dec(out: *mut CgOut, val: u8) {
+    if val >= 100 {
+        cg_write_byte(out, (0x30 + (val / 100)) as u8);
+        cg_write_byte(out, (0x30 + ((val / 10) % 10)) as u8);
+        cg_write_byte(out, (0x30 + (val % 10)) as u8);
+    } else if val >= 10 {
+        cg_write_byte(out, (0x30 + (val / 10)) as u8);
+        cg_write_byte(out, (0x30 + (val % 10)) as u8);
+    } else {
+        cg_write_byte(out, 0x30 + val);
+    }
+}
+
+fn cg_write_u32_dec(out: *mut CgOut, val: u32) {
+    // Emit decimal digits for a u32.
+    // We compute digits right-to-left into a small buffer, then emit.
+    let mut buf: [u8; 10] = [0; 10];
+    let mut n: u8 = 0;
+    let mut v: u32 = val;
+    if v == 0 {
+        cg_write_byte(out, 0x30);
+        return;
+    }
+    loop {
+        if v == 0 { break; }
+        buf[n as u32] = (0x30 + (v % 10)) as u8;
+        v = v / 10;
+        n += 1;
+    }
+    // Emit in reverse order
+    loop {
+        if n == 0 { break; }
+        n -= 1;
+        cg_write_byte(out, buf[n as u32]);
+    }
+}
+
+fn cg_write_u16_hex(out: *mut CgOut, val: u16) {
+    let hex: [u8; 16] = [
+        0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,
+        0x38,0x39,0x61,0x62,0x63,0x64,0x65,0x66,
+    ];
+    cg_write_byte(out, 0x24); // '$' — Motorola hex prefix
+    cg_write_byte(out, hex[((val >> 12) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  8) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  4) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  0) & 0xF) as u32]);
+}
+
+fn cg_write_u32_hex(out: *mut CgOut, val: u32) {
+    let hex: [u8; 16] = [
+        0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,
+        0x38,0x39,0x61,0x62,0x63,0x64,0x65,0x66,
+    ];
+    cg_write_byte(out, 0x24); // '$'
+    cg_write_byte(out, hex[((val >> 28) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >> 24) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >> 20) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >> 16) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >> 12) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  8) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  4) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  0) & 0xF) as u32]);
+}
+
+// ── Register name emission ────────────────────────────────
+
+fn cg_reg_name(out: *mut CgOut, reg: u8) {
+    // Data registers
+    if reg == REG_D0 { cg_write_str(out, &[0x64,0x30,0x00][0]); return; } // d0
+    if reg == REG_D1 { cg_write_str(out, &[0x64,0x31,0x00][0]); return; } // d1
+    if reg == REG_D2 { cg_write_str(out, &[0x64,0x32,0x00][0]); return; } // d2
+    if reg == REG_D3 { cg_write_str(out, &[0x64,0x33,0x00][0]); return; } // d3
+    if reg == REG_D4 { cg_write_str(out, &[0x64,0x34,0x00][0]); return; } // d4
+    if reg == REG_D5 { cg_write_str(out, &[0x64,0x35,0x00][0]); return; } // d5
+    // Address registers
+    if reg == REG_A0 { cg_write_str(out, &[0x61,0x30,0x00][0]); return; } // a0
+    if reg == REG_A1 { cg_write_str(out, &[0x61,0x31,0x00][0]); return; } // a1
+    if reg == REG_A6 { cg_write_str(out, &[0x61,0x36,0x00][0]); return; } // a6 (FP)
+    if reg == REG_A7 { cg_write_str(out, &[0x61,0x37,0x00][0]); return; } // a7 (SP)
+    cg_write_str(out, &[0x3F,0x3F,0x00][0]); // ??
+}
+
+// Emit the size suffix for a type_id: ".b", ".w", or ".l"
+fn cg_size_suffix(out: *mut CgOut, type_id: u8) {
+    if (type_id == TY_U8) | (type_id == TY_I8) | (type_id == TY_BOOL) {
+        cg_write_str(out, &[0x2E,0x62,0x00][0]); // ".b"
+    } else if (type_id == TY_U16) | (type_id == TY_I16) {
+        cg_write_str(out, &[0x2E,0x77,0x00][0]); // ".w"
+    } else {
+        cg_write_str(out, &[0x2E,0x6C,0x00][0]); // ".l"
+    }
+}
+
+// ── Label helpers ─────────────────────────────────────────
+
+fn cg_label_name(out: *mut CgOut, fn_idx: u8, label_idx: u8) {
+    cg_write_str(out, &[0x2E,0x4C,0x00][0]); // ".L"
+    cg_write_u8_dec(out, fn_idx);
+    cg_write_byte(out, 0x5F); // '_'
+    cg_write_u8_dec(out, label_idx);
+}
+
+fn cg_fn_label(out: *mut CgOut, fn_idx: u8, fn_name: *const Name) {
+    cg_write_str(out, &[0x66,0x6E,0x5F,0x00][0]); // "fn_"
+    let mut i: u8 = 0;
+    loop {
+        let c: u8 = (*fn_name).bytes[i as u32];
+        if c == 0 { break; }
+        cg_write_byte(out, c);
+        i += 1;
+    }
+    cg_write_byte(out, 0x3A); // ':'
+    cg_nl(out);
+}
+
+// ── Code generator state ──────────────────────────────────
+
+struct CgM68k {
+    out:      CgOut,
+    ra:       RegAlloc,
+    blk:      *const IrBlock,
+    st:       *const SymbolTable,
+    fn_idx:   u8,
+    frame_sz: u16,
+}
+
+fn cg_m68k_init(cg: *mut CgM68k,
+                blk: *const IrBlock,
+                st:  *const SymbolTable,
+                fn_idx: u8,
+                frame_sz: u16) {
+    cg_out_init(&mut (*cg).out);
+    ra_init(&mut (*cg).ra, frame_sz);
+    (*cg).blk      = blk;
+    (*cg).st       = st;
+    (*cg).fn_idx   = fn_idx;
+    (*cg).frame_sz = frame_sz;
+}
+
+// ── Prologue / epilogue ───────────────────────────────────
+// The 68k LINK instruction is purpose-built for function prologues:
+//   LINK A6,#-framesize
+//   - pushes current A6 onto stack
+//   - sets A6 = current SP (after push)
+//   - subtracts framesize from SP (allocating local space)
+// One instruction replaces PUSH EBP / MOV EBP,ESP / SUB ESP,framesize.
+
+fn cg_emit_prologue(cg: *mut CgM68k, frame_sz: u16) {
+    let out: *mut CgOut = &mut (*cg).out;
+    // LINK A6,#-frame_sz
+    cg_write_str(out, &[0x6C,0x69,0x6E,0x6B,0x20,0x61,0x36,0x2C,0x23,0x2D,0x00][0]); // "link a6,#-"
+    cg_write_u8_dec(out, frame_sz as u8); // frame_sz < 256 for Tier 0
+    cg_nl(out);
+    // Save callee-saved data registers we'll use: D3, D4, D5
+    // (D0-D2 are caller-saved and in our working pool)
+    // Use MOVEM.L for efficiency: MOVEM.L D3-D5/A2-A3,-(A7)
+    // For simplicity emit individual pushes — a real compiler would use MOVEM
+    cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x6D,0x2E,0x6C,0x20,
+                        0x64,0x33,0x2D,0x64,0x35,0x2C,0x2D,0x28,0x61,0x37,0x29,0x00][0]);
+    // "movem.l d3-d5,-(a7)"
+    cg_nl(out);
+}
+
+fn cg_emit_epilogue(cg: *mut CgM68k) {
+    let out: *mut CgOut = &mut (*cg).out;
+    // Restore callee-saved registers: MOVEM.L (A7)+,D3-D5
+    cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x6D,0x2E,0x6C,0x20,
+                        0x28,0x61,0x37,0x29,0x2B,0x2C,0x64,0x33,0x2D,0x64,0x35,0x00][0]);
+    // "movem.l (a7)+,d3-d5"
+    cg_nl(out);
+    // UNLK A6 — restore SP from A6, pop saved A6
+    cg_write_str(out, &[0x75,0x6E,0x6C,0x6B,0x20,0x61,0x36,0x00][0]); // "unlk a6"
+    cg_nl(out);
+    // RTS
+    cg_write_str(out, &[0x72,0x74,0x73,0x00][0]); // "rts"
+    cg_nl(out);
+}
+
+// ── Register access helpers ───────────────────────────────
+
+fn cg_ensure_reg(cg: *mut CgM68k, val: u8) -> u8 {
+    let reg: u8 = ra_get(&mut (*cg).ra, val);
+    if reg != REG_NONE { return reg; }
+    // Value spilled — reload (TODO: full spill reload)
+    let type_id: u8 = (*(*cg).blk).val_types[val as u32].type_id;
+    let want_addr: bool = type_wants_addr_reg(type_id);
+    return ra_alloc_typed(&mut (*cg).ra, val, want_addr);
+}
+
+fn cg_alloc_result(cg: *mut CgM68k, val: u8, type_id: u8) -> u8 {
+    let want_addr: bool = type_wants_addr_reg(type_id);
+    return ra_alloc_typed(&mut (*cg).ra, val, want_addr);
+}
+
+// ── 68k branch condition codes ────────────────────────────
+// Maps IR comparison kind to 68k Bcc mnemonic suffix.
+// 68k condition codes: eq, ne, lt, le, gt, ge, lo, ls, hi, hs (cc)
+// Signed:   BLT, BLE, BGT, BGE
+// Unsigned: BLO (below), BLS (below/same), BHI (higher), BHS/BCC (higher/same)
+
+fn cg_bcc_mnem(out: *mut CgOut, ir_kind: u8) {
+    // Emit just the condition suffix letters (caller adds the 'b' prefix)
+    if ir_kind == IR_EQ   { cg_write_str(out, &[0x65,0x71,0x00][0]); return; } // eq
+    if ir_kind == IR_NEQ  { cg_write_str(out, &[0x6E,0x65,0x00][0]); return; } // ne
+    if ir_kind == IR_LT   { cg_write_str(out, &[0x6C,0x74,0x00][0]); return; } // lt (signed)
+    if ir_kind == IR_LTE  { cg_write_str(out, &[0x6C,0x65,0x00][0]); return; } // le (signed)
+    if ir_kind == IR_GT   { cg_write_str(out, &[0x67,0x74,0x00][0]); return; } // gt (signed)
+    if ir_kind == IR_GTE  { cg_write_str(out, &[0x67,0x65,0x00][0]); return; } // ge (signed)
+    if ir_kind == IR_LTU  { cg_write_str(out, &[0x6C,0x6F,0x00][0]); return; } // lo (unsigned)
+    if ir_kind == IR_LTEU { cg_write_str(out, &[0x6C,0x73,0x00][0]); return; } // ls (unsigned)
+    if ir_kind == IR_GTU  { cg_write_str(out, &[0x68,0x69,0x00][0]); return; } // hi (unsigned)
+    if ir_kind == IR_GTEU { cg_write_str(out, &[0x63,0x63,0x00][0]); return; } // cc / hs (unsigned)
+    cg_write_str(out, &[0x65,0x71,0x00][0]); // fallback: eq
+}
+
+// ── Instruction translator ────────────────────────────────
+// IMPORTANT: 68k syntax is SOURCE, DESTINATION (opposite of Intel).
+// MOVE.L D0,D1  means D1 = D0  (source D0, destination D1)
+// ADD.L  D1,D0  means D0 = D0 + D1
+
+fn cg_translate_instr(cg: *mut CgM68k, instr_idx: u8) {
+    let out: *mut CgOut = &mut (*cg).out;
+    let instr: *const IrInstr = &(*(*cg).blk).instrs[instr_idx as u32];
+    let kind: u8 = (*instr).kind;
+
+    // ── IR_LABEL ─────────────────────────────────────────
+    if kind == IR_LABEL {
+        cg_label_name(out, (*cg).fn_idx, (*instr).a);
+        cg_write_byte(out, 0x3A); // ':'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LI ────────────────────────────────────────────
+    // MOVE.L #imm,Dn   or   MOVE.L #imm,An (for pointer types)
+    if kind == IR_LI {
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        let imm_lo: u16 = (*(*cg).blk).imms[instr_idx as u32].lo;
+        let imm_hi: u16 = (*(*cg).blk).imms[instr_idx as u32].hi;
+        let full_imm: u32 = ((imm_hi as u32) << 16) | (imm_lo as u32);
+
+        // MOVE.sz #imm,reg
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_str(out, &[0x20,0x23,0x00][0]); // " #"
+        if (type_id == TY_U32) | (type_id == TY_I32) | is_pointer_type(type_id) {
+            cg_write_u32_hex(out, full_imm);
+        } else {
+            cg_write_u16_hex(out, imm_lo);
+        }
+        cg_write_byte(out, 0x2C); // ','
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_MOV ───────────────────────────────────────────
+    // MOVE.sz src,dst
+    if kind == IR_MOV {
+        let type_id: u8 = (*instr).type_id;
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20); // ' '
+        cg_reg_name(out, src_reg);
+        cg_write_byte(out, 0x2C); // ','
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_FRAME_ADDR ─────────────────────────────────────
+    // LEA -offset(A6),An   — loads address of local variable into address reg
+    // Locals are below A6: local at frame_offset F is at (A6 - F - offset_adj)
+    // Frame layout after LINK: A6 points to saved-A6 word.
+    // Locals start at A6-4 (after MOVEM of D3-D5 = 3 longs = 12 bytes).
+    // We adjust by adding 12 to the frame_offset.
+    if kind == IR_FRAME_ADDR {
+        let frame_off: u16 = (((*instr).b as u16) << 8) | ((*instr).a as u16);
+        // Total offset from A6: frame_off + 12 (saved D3/D4/D5 space)
+        let adj_off: u16 = frame_off + 12;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, TY_PTR_M);
+        // LEA -adj_off(a6),An
+        cg_write_str(out, &[0x6C,0x65,0x61,0x20,0x2D,0x00][0]); // "lea -"
+        cg_write_u8_dec(out, adj_off as u8);
+        cg_write_str(out, &[0x28,0x61,0x36,0x29,0x2C,0x00][0]); // "(a6),"
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LOAD ──────────────────────────────────────────
+    // MOVE.sz (An),Dn   — load through pointer in address register
+    // If the pointer is in a data register (shouldn't happen with proper
+    // allocation, but handle gracefully by moving to A0 first).
+    if kind == IR_LOAD {
+        let ptr_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let type_id: u8 = (*instr).b; // pointee type
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+
+        // If ptr_reg is a data register, we need to move it to an addr reg first
+        let effective_ptr: u8 = if ra_is_data_reg(ptr_reg) {
+            // Move to A0 temporarily (may evict existing A0 value)
+            // This is a spill scenario — for now just use A0 directly
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x61,0x20,0x00][0]); // "movea "
+            cg_reg_name(out, ptr_reg);
+            cg_write_str(out, &[0x2C,0x61,0x30,0x0A,0x00][0]); // ",a0\n"
+            REG_A0
+        } else {
+            ptr_reg
+        };
+
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20); // ' '
+        cg_write_byte(out, 0x28); // '('
+        cg_reg_name(out, effective_ptr);
+        cg_write_byte(out, 0x29); // ')'
+        cg_write_byte(out, 0x2C); // ','
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+
+        // Sign-extend byte/word loads into full register
+        if (type_id == TY_I8) | (type_id == TY_I16) {
+            // EXT.W then EXT.L for sign extension
+            if type_id == TY_I8 {
+                cg_write_str(out, &[0x65,0x78,0x74,0x2E,0x77,0x20][0]); // "ext.w "
+                cg_reg_name(out, dst_reg);
+                cg_nl(out);
+            }
+            cg_write_str(out, &[0x65,0x78,0x74,0x2E,0x6C,0x20][0]); // "ext.l "
+            cg_reg_name(out, dst_reg);
+            cg_nl(out);
+        }
+        return;
+    }
+
+    // ── IR_STORE ─────────────────────────────────────────
+    // MOVE.sz Dn,(An)   — store through pointer
+    if kind == IR_STORE {
+        let ptr_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let val_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*(*cg).blk).val_types[(*instr).b as u32].type_id;
+
+        let effective_ptr: u8 = if ra_is_data_reg(ptr_reg) {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x61,0x20,0x00][0]); // "movea "
+            cg_reg_name(out, ptr_reg);
+            cg_write_str(out, &[0x2C,0x61,0x30,0x0A,0x00][0]); // ",a0\n"
+            REG_A0
+        } else {
+            ptr_reg
+        };
+
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, val_reg);
+        cg_write_byte(out, 0x2C);
+        cg_write_byte(out, 0x28); // '('
+        cg_reg_name(out, effective_ptr);
+        cg_write_byte(out, 0x29); // ')'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LOAD_FIELD ─────────────────────────────────────
+    // MOVE.sz offset(An),Dn
+    if kind == IR_LOAD_FIELD {
+        let base_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let field_off: u16 = (((*instr).c as u16) << 8) | ((*instr).b as u16);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+
+        let effective_base: u8 = if ra_is_data_reg(base_reg) {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x61,0x20,0x00][0]);
+            cg_reg_name(out, base_reg);
+            cg_write_str(out, &[0x2C,0x61,0x30,0x0A,0x00][0]);
+            REG_A0
+        } else {
+            base_reg
+        };
+
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_write_u16_hex(out, field_off);
+        cg_write_byte(out, 0x28); // '('
+        cg_reg_name(out, effective_base);
+        cg_write_byte(out, 0x29); // ')'
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_STORE_FIELD ────────────────────────────────────
+    // MOVE.sz Dn,offset(An)
+    if kind == IR_STORE_FIELD {
+        let val_reg: u8 = cg_ensure_reg(cg, (*instr).dst); // val in dst slot
+        let base_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let field_off: u16 = (((*instr).c as u16) << 8) | ((*instr).b as u16);
+        let type_id: u8 = (*(*cg).blk).val_types[(*instr).dst as u32].type_id;
+
+        let effective_base: u8 = if ra_is_data_reg(base_reg) {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x61,0x20,0x00][0]);
+            cg_reg_name(out, base_reg);
+            cg_write_str(out, &[0x2C,0x61,0x30,0x0A,0x00][0]);
+            REG_A0
+        } else {
+            base_reg
+        };
+
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, val_reg);
+        cg_write_byte(out, 0x2C);
+        cg_write_u16_hex(out, field_off);
+        cg_write_byte(out, 0x28); // '('
+        cg_reg_name(out, effective_base);
+        cg_write_byte(out, 0x29); // ')'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_ADD ───────────────────────────────────────────
+    // ADD.sz src,dst   (dst = dst + src on 68k)
+    // We emit: MOVE.sz lhs,dst / ADD.sz rhs,dst
+    if kind == IR_ADD {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        // move.sz lhs,dst
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, lhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        // add.sz rhs,dst
+        cg_write_str(out, &[0x61,0x64,0x64,0x00][0]); // "add"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, rhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_SUB ───────────────────────────────────────────
+    // SUB.sz rhs,dst  means  dst = dst - rhs
+    if kind == IR_SUB {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, lhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        cg_write_str(out, &[0x73,0x75,0x62,0x00][0]); // "sub"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, rhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_AND / IR_OR / IR_XOR ───────────────────────────
+    // 68k logical ops: AND.sz src,dst / OR.sz src,dst / EOR.sz src,dst
+    // Note: XOR is EOR on 68k (Exclusive OR).
+    if (kind == IR_AND) | (kind == IR_OR) | (kind == IR_XOR) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, lhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        if kind == IR_AND { cg_write_str(out, &[0x61,0x6E,0x64,0x00][0]); } // "and"
+        else if kind == IR_OR { cg_write_str(out, &[0x6F,0x72,0x00][0]); }  // "or"
+        else               { cg_write_str(out, &[0x65,0x6F,0x72,0x00][0]); } // "eor" (XOR)
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, rhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_SHL / IR_SHR / IR_SHRS ────────────────────────
+    // 68k shifts: LSL.sz Dn,Dn  (logical shift left)
+    //             LSR.sz Dn,Dn  (logical shift right)
+    //             ASR.sz Dn,Dn  (arithmetic shift right)
+    // Shift count is in the source data register.
+    if (kind == IR_SHL) | (kind == IR_SHR) | (kind == IR_SHRS) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let cnt_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        // Copy lhs into dst first
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, lhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        // LSL/LSR/ASR cnt_reg,dst_reg
+        if kind == IR_SHL {
+            cg_write_str(out, &[0x6C,0x73,0x6C,0x00][0]); // "lsl"
+        } else if kind == IR_SHRS {
+            cg_write_str(out, &[0x61,0x73,0x72,0x00][0]); // "asr"
+        } else {
+            cg_write_str(out, &[0x6C,0x73,0x72,0x00][0]); // "lsr"
+        }
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, cnt_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_MUL ───────────────────────────────────────────
+    // 68000: MULS.W (signed 16x16→32) or MULU.W (unsigned)
+    // 68020+: MULS.L / MULU.L (32x32→32)
+    // We target 68020+ (Mac OS 8 requires 68020 minimum).
+    if kind == IR_MUL {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x2E,0x6C,0x20][0]); // "move.l "
+        cg_reg_name(out, lhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        if (type_id == TY_I8) | (type_id == TY_I16) | (type_id == TY_I32) {
+            cg_write_str(out, &[0x6D,0x75,0x6C,0x73,0x2E,0x6C,0x20][0]); // "muls.l "
+        } else {
+            cg_write_str(out, &[0x6D,0x75,0x6C,0x75,0x2E,0x6C,0x20][0]); // "mulu.l "
+        }
+        cg_reg_name(out, rhs_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_NEG ───────────────────────────────────────────
+    // NEG.sz Dn  (Dn = 0 - Dn)
+    if kind == IR_NEG {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, src_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        cg_write_str(out, &[0x6E,0x65,0x67,0x00][0]); // "neg"
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_NOT ───────────────────────────────────────────
+    // NOT.sz Dn  (bitwise complement) or  EORI.sz #1,Dn  (boolean toggle)
+    if kind == IR_NOT {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, type_id);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+        cg_size_suffix(out, type_id);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, src_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+        if type_id == TY_BOOL {
+            // EORI.B #1,Dn  (toggle the low bit)
+            cg_write_str(out, &[0x65,0x6F,0x72,0x69,0x2E,0x62,0x20,0x23,0x31,0x2C,0x00][0]); // "eori.b #1,"
+            cg_reg_name(out, dst_reg);
+        } else {
+            cg_write_str(out, &[0x6E,0x6F,0x74,0x00][0]); // "not"
+            cg_size_suffix(out, type_id);
+            cg_write_byte(out, 0x20);
+            cg_reg_name(out, dst_reg);
+        }
+        cg_nl(out);
+        return;
+    }
+
+    // ── Comparisons ──────────────────────────────────────
+    // 68k has no SETCC until 68060. We use the conditional branch trick:
+    //   CMP.sz rhs,lhs    (sets condition codes; note: CMP is lhs-rhs semantics)
+    //   MOVEQ #0,dst      (clear result)
+    //   Bcc .set_true
+    //   BRA .done
+    // .set_true:
+    //   MOVEQ #1,dst
+    // .done:
+    // This is 5 instructions. We use a local label counter in the block.
+    if (kind == IR_EQ)  | (kind == IR_NEQ)  |
+       (kind == IR_LT)  | (kind == IR_LTE)  |
+       (kind == IR_GT)  | (kind == IR_GTE)  |
+       (kind == IR_LTU) | (kind == IR_LTEU) |
+       (kind == IR_GTU) | (kind == IR_GTEU) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let cmp_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, TY_BOOL);
+
+        // CMP.sz rhs,lhs  — 68k CMP subtracts src from dst: lhs - rhs, sets flags
+        cg_write_str(out, &[0x63,0x6D,0x70,0x00][0]); // "cmp"
+        cg_size_suffix(out, cmp_type);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, rhs_reg); // source (rhs)
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, lhs_reg); // destination for comparison (lhs)
+        cg_nl(out);
+
+        // MOVEQ #0,dst  (clear result; MOVEQ is 1-cycle 8-bit immediate)
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x71,0x20,0x23,0x30,0x2C,0x00][0]); // "moveq #0,"
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+
+        // Bcc .set_true  (branch if condition matches)
+        cg_write_byte(out, 0x62); // 'b'
+        cg_bcc_mnem(out, kind);
+        cg_write_byte(out, 0x20);
+        cg_write_str(out, &[0x2E,0x53,0x54,0x00][0]); // ".ST" (set_true marker)
+        cg_write_u8_dec(out, instr_idx);
+        cg_nl(out);
+
+        // BRA .done
+        cg_write_str(out, &[0x62,0x72,0x61,0x20,0x2E,0x44,0x4E,0x00][0]); // "bra .DN"
+        cg_write_u8_dec(out, instr_idx);
+        cg_nl(out);
+
+        // .set_true label
+        cg_write_str(out, &[0x2E,0x53,0x54,0x00][0]); // ".ST"
+        cg_write_u8_dec(out, instr_idx);
+        cg_write_byte(out, 0x3A); // ':'
+        cg_nl(out);
+
+        // MOVEQ #1,dst
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x71,0x20,0x23,0x31,0x2C,0x00][0]); // "moveq #1,"
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+
+        // .done label
+        cg_write_str(out, &[0x2E,0x44,0x4E,0x00][0]); // ".DN"
+        cg_write_u8_dec(out, instr_idx);
+        cg_write_byte(out, 0x3A); // ':'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_CAST ──────────────────────────────────────────
+    // Type conversion using MOVE with size suffix for truncation,
+    // EXT.W / EXT.L for sign extension (68k built-in instructions).
+    if kind == IR_CAST {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let src_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+        let dst_type: u8 = (*instr).b;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst, dst_type);
+
+        // Copy source to destination first
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+        cg_size_suffix(out, src_type);
+        cg_write_byte(out, 0x20);
+        cg_reg_name(out, src_reg);
+        cg_write_byte(out, 0x2C);
+        cg_reg_name(out, dst_reg);
+        cg_nl(out);
+
+        // Sign extension for widening signed casts
+        if (src_type == TY_I8) & ((dst_type == TY_I16) | (dst_type == TY_I32)) {
+            cg_write_str(out, &[0x65,0x78,0x74,0x2E,0x77,0x20][0]); // "ext.w "
+            cg_reg_name(out, dst_reg);
+            cg_nl(out);
+            if dst_type == TY_I32 {
+                cg_write_str(out, &[0x65,0x78,0x74,0x2E,0x6C,0x20][0]); // "ext.l "
+                cg_reg_name(out, dst_reg);
+                cg_nl(out);
+            }
+        } else if (src_type == TY_I16) & (dst_type == TY_I32) {
+            cg_write_str(out, &[0x65,0x78,0x74,0x2E,0x6C,0x20][0]); // "ext.l "
+            cg_reg_name(out, dst_reg);
+            cg_nl(out);
+        }
+        // Truncation and unsigned widening: MOVE with source size handles it
+        // (68k data registers hold 32-bit values; smaller MOVE just writes low bits)
+        return;
+    }
+
+    // ── IR_JMP ───────────────────────────────────────────
+    if kind == IR_JMP {
+        cg_write_str(out, &[0x62,0x72,0x61,0x20,0x00][0]); // "bra "
+        cg_label_name(out, (*cg).fn_idx, (*instr).a);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_BRCOND ────────────────────────────────────────
+    // Condition value is a boolean byte (0 or 1) in a data register.
+    // TST.B Dn  sets condition codes.
+    // BNE true_label / BRA false_label
+    if kind == IR_BRCOND {
+        let cond_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        // TST.B cond_reg  (sets Z flag if cond == 0)
+        cg_write_str(out, &[0x74,0x73,0x74,0x2E,0x62,0x20,0x00][0]); // "tst.b "
+        cg_reg_name(out, cond_reg);
+        cg_nl(out);
+        // BNE true_label
+        cg_write_str(out, &[0x62,0x6E,0x65,0x20,0x00][0]); // "bne "
+        cg_label_name(out, (*cg).fn_idx, (*instr).b);
+        cg_nl(out);
+        // BRA false_label
+        cg_write_str(out, &[0x62,0x72,0x61,0x20,0x00][0]); // "bra "
+        cg_label_name(out, (*cg).fn_idx, (*instr).c);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_CALL ──────────────────────────────────────────
+    // 68k call: push args right-to-left onto stack using MOVE.L Dn,-(A7)
+    // First four integer args go into D0-D3 (our convention, not Mac Pascal).
+    // Return value comes back in D0.
+    if kind == IR_CALL {
+        let fn_idx: u8   = (*instr).a;
+        let arg_count: u8 = (*instr).b;
+        let arg_slot: u8  = (*instr).c;
+
+        // Push args 5+ right-to-left
+        let mut ai: u8 = arg_count;
+        loop {
+            if ai <= 4 { break; }
+            ai -= 1;
+            let arg_val: u8 = (*(*cg).blk).arg_buf[(arg_slot + ai) as u32];
+            let arg_reg: u8 = cg_ensure_reg(cg, arg_val);
+            let arg_type: u8 = (*(*cg).blk).val_types[arg_val as u32].type_id;
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]); // "move"
+            cg_size_suffix(out, arg_type);
+            cg_write_byte(out, 0x20);
+            cg_reg_name(out, arg_reg);
+            cg_write_str(out, &[0x2C,0x2D,0x28,0x61,0x37,0x29,0x0A,0x00][0]); // ",-(a7)\n"
+        }
+
+        // Move first 4 args into D0-D3
+        let arg_dregs: [u8; 4] = [REG_D0, REG_D1, REG_D2, REG_D3];
+        let mut ai2: u8 = 0;
+        loop {
+            if ai2 >= arg_count { break; }
+            if ai2 >= 4 { break; }
+            let arg_val: u8 = (*(*cg).blk).arg_buf[(arg_slot + ai2) as u32];
+            let arg_reg: u8 = cg_ensure_reg(cg, arg_val);
+            let target: u8  = arg_dregs[ai2 as u32];
+            let arg_type: u8 = (*(*cg).blk).val_types[arg_val as u32].type_id;
+            if arg_reg != target {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+                cg_size_suffix(out, arg_type);
+                cg_write_byte(out, 0x20);
+                cg_reg_name(out, arg_reg);
+                cg_write_byte(out, 0x2C);
+                cg_reg_name(out, target);
+                cg_nl(out);
+            }
+            ai2 += 1;
+        }
+
+        // JSR fn_name
+        let fn_name: *const Name = &(*(*cg).st).fns[fn_idx as u32].name;
+        cg_write_str(out, &[0x6A,0x73,0x72,0x20,0x66,0x6E,0x5F,0x00][0]); // "jsr fn_"
+        let mut ni: u8 = 0;
+        loop {
+            let c: u8 = (*fn_name).bytes[ni as u32];
+            if c == 0 { break; }
+            cg_write_byte(out, c);
+            ni += 1;
+        }
+        cg_nl(out);
+
+        // Clean stack if extra args were pushed (4 bytes each)
+        if arg_count > 4 {
+            let extra: u8 = arg_count - 4;
+            let stack_bytes: u8 = extra * 4;
+            // ADDA.L #n,A7
+            cg_write_str(out, &[0x61,0x64,0x64,0x61,0x2E,0x6C,0x20,0x23,0x00][0]); // "adda.l #"
+            cg_write_u8_dec(out, stack_bytes);
+            cg_write_str(out, &[0x2C,0x61,0x37,0x0A,0x00][0]); // ",a7\n"
+        }
+
+        // Capture return value if needed (D0 for data, A0 for pointers)
+        if (*instr).dst != IR_VAL_NONE {
+            let ret_type: u8 = (*instr).type_id;
+            let dst_reg: u8  = cg_alloc_result(cg, (*instr).dst, ret_type);
+            let src_ret: u8  = if is_pointer_type(ret_type) { REG_A0 } else { REG_D0 };
+            if dst_reg != src_ret {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+                cg_size_suffix(out, ret_type);
+                cg_write_byte(out, 0x20);
+                cg_reg_name(out, src_ret);
+                cg_write_byte(out, 0x2C);
+                cg_reg_name(out, dst_reg);
+                cg_nl(out);
+            }
+        }
+        return;
+    }
+
+    // ── IR_RET ───────────────────────────────────────────
+    // Move return value to D0 (integers) or A0 (pointers), then epilogue.
+    if kind == IR_RET {
+        let val_reg: u8  = cg_ensure_reg(cg, (*instr).a);
+        let ret_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+        let ret_dest: u8 = if is_pointer_type(ret_type) { REG_A0 } else { REG_D0 };
+        if val_reg != ret_dest {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x65,0x00][0]);
+            cg_size_suffix(out, ret_type);
+            cg_write_byte(out, 0x20);
+            cg_reg_name(out, val_reg);
+            cg_write_byte(out, 0x2C);
+            cg_reg_name(out, ret_dest);
+            cg_nl(out);
+        }
+        cg_emit_epilogue(cg);
+        return;
+    }
+
+    // ── IR_RET_VOID ──────────────────────────────────────
+    if kind == IR_RET_VOID {
+        cg_emit_epilogue(cg);
+        return;
+    }
+}
+
+// ── Top-level function code generation ───────────────────
+
+fn cg_m68k_gen_fn(cg: *mut CgM68k,
+                  fn_entry: *const FnEntry,
+                  blk: *const IrBlock) {
+    cg_fn_label(&mut (*cg).out, (*cg).fn_idx, &(*fn_entry).name);
+    cg_emit_prologue(cg, (*cg).frame_sz);
+
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*blk).instr_count { break; }
+        cg_translate_instr(cg, i);
+        i += 1;
+    }
+}

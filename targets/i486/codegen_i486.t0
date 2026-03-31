@@ -1,0 +1,971 @@
+// codegen_i486.t0
+// Code generator for the Intel 486 / 386 in 32-bit flat protected mode.
+// Reads an IrBlock and emits NASM assembly to a CgOut buffer.
+//
+// Depends on: symbol_table.t0, ir.t0
+//
+// Differences from codegen_v30.t0:
+//   - 32-bit registers (EAX, EBX, ECX, EDX, ESI, EDI, EBP, ESP)
+//   - Pointer width = 4 bytes; u32 fits in one register (no DX:EAX split)
+//   - SETCC instructions available — no short-jump comparison hack
+//   - Flat addressing — no segment registers, no near/far pointer distinction
+//   - Stack operations are 32-bit (PUSH/POP move 4 bytes)
+//   - Frame offsets are 32-bit: [EBP - offset]
+//   - All immediate values fit in 32-bit operands natively
+//
+// Calling convention (cdecl, matches targets/i486/README.md):
+//   Args 1-4:   EAX, EBX, ECX, EDX (left to right)
+//   Args 5+:    pushed right-to-left by caller; caller cleans stack
+//   Return:     EAX (all widths — no DX:EAX split needed)
+//   Callee-saved: ESI, EDI, EBP
+//   Caller-saved: EAX, EBX, ECX, EDX
+//   Frame:      PUSH EBP / MOV EBP,ESP prologue
+//               Locals at [EBP - offset]
+//
+// Output: NASM source targeting 32-bit protected mode flat binary.
+// Assemble: nasm -f elf32 output.asm (for DOS extender / protected mode)
+//           or: nasm -f bin with appropriate [bits 32] header
+
+// ── Register identifiers ──────────────────────────────────
+// Same logical pool as V30 — just wider physical registers.
+
+const REG_EAX:  u8 = 0;
+const REG_EBX:  u8 = 1;
+const REG_ECX:  u8 = 2;
+const REG_EDX:  u8 = 3;
+const REG_ESI:  u8 = 4;
+const REG_EDI:  u8 = 5;
+const REG_EBP:  u8 = 6;   // frame pointer — never allocated
+const REG_ESP:  u8 = 7;   // stack pointer — never allocated
+const REG_NONE: u8 = 0xFF;
+
+const NWORK_REGS: u8 = 6;   // EAX EBX ECX EDX ESI EDI
+
+// ── Register allocator ────────────────────────────────────
+// Identical structure to V30. LRU pool of 6 working registers.
+
+const RA_EMPTY: u8 = 0xFF;
+
+struct RegAlloc {
+    val_to_reg: [u8; 256],   // IR value → register (REG_NONE if not allocated)
+    reg_to_val: [u8; 6],     // register → IR value (RA_EMPTY if free)
+    spill_base:  u16,
+    spill_count: u8,
+    age:         [u8; 6],
+    age_counter: u8,
+}
+
+fn ra_init(ra: *mut RegAlloc, frame_size: u16) {
+    let mut i: u16 = 0;
+    loop {
+        if i >= 256 { break; }
+        (*ra).val_to_reg[i as u32] = REG_NONE;
+        i += 1;
+    }
+    let mut j: u8 = 0;
+    loop {
+        if j >= NWORK_REGS { break; }
+        (*ra).reg_to_val[j as u32] = RA_EMPTY;
+        (*ra).age[j as u32]        = 0;
+        j += 1;
+    }
+    (*ra).spill_base  = frame_size;
+    (*ra).spill_count = 0;
+    (*ra).age_counter = 0;
+}
+
+fn ra_find_free(ra: *const RegAlloc) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= NWORK_REGS { break; }
+        if (*ra).reg_to_val[i as u32] == RA_EMPTY { return i; }
+        i += 1;
+    }
+    return REG_NONE;
+}
+
+fn ra_find_oldest(ra: *const RegAlloc) -> u8 {
+    let mut oldest_reg: u8 = 0;
+    let mut oldest_age: u8 = (*ra).age[0];
+    let mut i: u8 = 1;
+    loop {
+        if i >= NWORK_REGS { break; }
+        if (*ra).age[i as u32] < oldest_age {
+            oldest_age = (*ra).age[i as u32];
+            oldest_reg = i;
+        }
+        i += 1;
+    }
+    return oldest_reg;
+}
+
+fn ra_touch(ra: *mut RegAlloc, reg: u8) {
+    (*ra).age_counter += 1;
+    (*ra).age[reg as u32] = (*ra).age_counter;
+}
+
+fn ra_alloc(ra: *mut RegAlloc, val: u8) -> u8 {
+    let free_reg: u8 = ra_find_free(ra);
+    let reg: u8 = if free_reg != REG_NONE { free_reg } else { ra_find_oldest(ra) };
+    let prev_val: u8 = (*ra).reg_to_val[reg as u32];
+    if prev_val != RA_EMPTY {
+        (*ra).val_to_reg[prev_val as u32] = REG_NONE;
+    }
+    (*ra).reg_to_val[reg as u32] = val;
+    (*ra).val_to_reg[val as u32] = reg;
+    ra_touch(ra, reg);
+    return reg;
+}
+
+fn ra_get(ra: *mut RegAlloc, val: u8) -> u8 {
+    let reg: u8 = (*ra).val_to_reg[val as u32];
+    if reg != REG_NONE { ra_touch(ra, reg); }
+    return reg;
+}
+
+fn ra_free_val(ra: *mut RegAlloc, val: u8) {
+    let reg: u8 = (*ra).val_to_reg[val as u32];
+    if reg != REG_NONE {
+        (*ra).reg_to_val[reg as u32] = RA_EMPTY;
+        (*ra).val_to_reg[val as u32] = REG_NONE;
+    }
+}
+
+// ── Output buffer ─────────────────────────────────────────
+
+const CG_BUF_SIZE: u16 = 0x4000;   // 16KB per function
+
+struct CgOut {
+    buf:   [u8; 0x4000],
+    pos:   u16,
+    error: u8,
+}
+
+fn cg_out_init(out: *mut CgOut) {
+    (*out).pos   = 0;
+    (*out).error = 0;
+}
+
+fn cg_write_byte(out: *mut CgOut, b: u8) {
+    if (*out).pos >= CG_BUF_SIZE { (*out).error = 1; return; }
+    (*out).buf[(*out).pos as u32] = b;
+    (*out).pos += 1;
+}
+
+fn cg_write_str(out: *mut CgOut, s: *const u8) {
+    let mut i: u32 = 0;
+    loop {
+        let c: u8 = s[i];
+        if c == 0 { break; }
+        cg_write_byte(out, c);
+        i += 1;
+    }
+}
+
+fn cg_nl(out: *mut CgOut) { cg_write_byte(out, 0x0A); }
+
+fn cg_write_u8_dec(out: *mut CgOut, val: u8) {
+    if val >= 100 {
+        cg_write_byte(out, (0x30 + (val / 100)) as u8);
+        cg_write_byte(out, (0x30 + ((val / 10) % 10)) as u8);
+        cg_write_byte(out, (0x30 + (val % 10)) as u8);
+    } else if val >= 10 {
+        cg_write_byte(out, (0x30 + (val / 10)) as u8);
+        cg_write_byte(out, (0x30 + (val % 10)) as u8);
+    } else {
+        cg_write_byte(out, 0x30 + val);
+    }
+}
+
+fn cg_write_u16_hex(out: *mut CgOut, val: u16) {
+    let hex: [u8; 16] = [
+        0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,
+        0x38,0x39,0x61,0x62,0x63,0x64,0x65,0x66,
+    ];
+    cg_write_byte(out, 0x30); cg_write_byte(out, 0x78);
+    cg_write_byte(out, hex[((val >> 12) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  8) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  4) & 0xF) as u32]);
+    cg_write_byte(out, hex[((val >>  0) & 0xF) as u32]);
+}
+
+fn cg_write_u32_hex(out: *mut CgOut, val: u32) {
+    cg_write_u16_hex(out, (val >> 16) as u16);
+    cg_write_u16_hex(out, (val & 0xFFFF) as u16);
+}
+
+// ── Register name emission ────────────────────────────────
+// 486 has three tiers: 32-bit (eax), 16-bit (ax), 8-bit (al).
+// We use 32-bit for all word/dword ops, 8-bit for byte ops.
+// 16-bit is only needed for explicit u16 loads/stores.
+
+fn cg_reg32(out: *mut CgOut, reg: u8) {
+    // "eax" "ebx" "ecx" "edx" "esi" "edi" "ebp" "esp"
+    if reg == REG_EAX { cg_write_str(out, &[0x65,0x61,0x78,0x00][0]); return; } // eax
+    if reg == REG_EBX { cg_write_str(out, &[0x65,0x62,0x78,0x00][0]); return; } // ebx
+    if reg == REG_ECX { cg_write_str(out, &[0x65,0x63,0x78,0x00][0]); return; } // ecx
+    if reg == REG_EDX { cg_write_str(out, &[0x65,0x64,0x78,0x00][0]); return; } // edx
+    if reg == REG_ESI { cg_write_str(out, &[0x65,0x73,0x69,0x00][0]); return; } // esi
+    if reg == REG_EDI { cg_write_str(out, &[0x65,0x64,0x69,0x00][0]); return; } // edi
+    if reg == REG_EBP { cg_write_str(out, &[0x65,0x62,0x70,0x00][0]); return; } // ebp
+    if reg == REG_ESP { cg_write_str(out, &[0x65,0x73,0x70,0x00][0]); return; } // esp
+}
+
+fn cg_reg16(out: *mut CgOut, reg: u8) {
+    // "ax" "bx" "cx" "dx" "si" "di" "bp" "sp"
+    if reg == REG_EAX { cg_write_str(out, &[0x61,0x78,0x00][0]); return; }
+    if reg == REG_EBX { cg_write_str(out, &[0x62,0x78,0x00][0]); return; }
+    if reg == REG_ECX { cg_write_str(out, &[0x63,0x78,0x00][0]); return; }
+    if reg == REG_EDX { cg_write_str(out, &[0x64,0x78,0x00][0]); return; }
+    if reg == REG_ESI { cg_write_str(out, &[0x73,0x69,0x00][0]); return; }
+    if reg == REG_EDI { cg_write_str(out, &[0x64,0x69,0x00][0]); return; }
+}
+
+fn cg_reg8(out: *mut CgOut, reg: u8) {
+    // "al" "bl" "cl" "dl" — ESI/EDI have no 8-bit forms
+    if reg == REG_EAX { cg_write_str(out, &[0x61,0x6C,0x00][0]); return; }
+    if reg == REG_EBX { cg_write_str(out, &[0x62,0x6C,0x00][0]); return; }
+    if reg == REG_ECX { cg_write_str(out, &[0x63,0x6C,0x00][0]); return; }
+    if reg == REG_EDX { cg_write_str(out, &[0x64,0x6C,0x00][0]); return; }
+    cg_write_str(out, &[0x3F,0x3F,0x00][0]); // ?? (ESI/EDI: should not reach here for u8)
+}
+
+// Emit the correctly-sized register name for a given type_id
+fn cg_reg_typed(out: *mut CgOut, reg: u8, type_id: u8) {
+    if (type_id == TY_U8) | (type_id == TY_I8) | (type_id == TY_BOOL) {
+        cg_reg8(out, reg);
+    } else if (type_id == TY_U16) | (type_id == TY_I16) {
+        cg_reg16(out, reg);
+    } else {
+        // u32, i32, pointers (4-byte on 486) → 32-bit register
+        cg_reg32(out, reg);
+    }
+}
+
+// ── Memory operand helpers ────────────────────────────────
+
+// Emit the NASM size keyword for a type
+fn cg_size_prefix(out: *mut CgOut, type_id: u8) {
+    if (type_id == TY_U8) | (type_id == TY_I8) | (type_id == TY_BOOL) {
+        cg_write_str(out, &[0x62,0x79,0x74,0x65,0x20][0]);   // "byte "
+    } else if (type_id == TY_U16) | (type_id == TY_I16) {
+        cg_write_str(out, &[0x77,0x6F,0x72,0x64,0x20][0]);   // "word "
+    } else {
+        cg_write_str(out, &[0x64,0x77,0x6F,0x72,0x64,0x20][0]); // "dword "
+    }
+}
+
+// Emit "[ebp - offset]"
+fn cg_ebp_rel(out: *mut CgOut, offset: u16, type_id: u8) {
+    cg_size_prefix(out, type_id);
+    cg_write_str(out, &[0x5B,0x65,0x62,0x70,0x2D][0]); // "[ebp-"
+    cg_write_u16_hex(out, offset);
+    cg_write_byte(out, 0x5D); // ']'
+}
+
+// ── Label helpers ─────────────────────────────────────────
+
+fn cg_label_name(out: *mut CgOut, fn_idx: u8, label_idx: u8) {
+    cg_write_str(out, &[0x2E,0x4C,0x00][0]); // ".L"
+    cg_write_u8_dec(out, fn_idx);
+    cg_write_byte(out, 0x5F); // '_'
+    cg_write_u8_dec(out, label_idx);
+}
+
+fn cg_fn_label(out: *mut CgOut, fn_idx: u8, fn_name: *const Name) {
+    cg_write_str(out, &[0x66,0x6E,0x5F][0]); // "fn_"
+    let mut i: u8 = 0;
+    loop {
+        let c: u8 = (*fn_name).bytes[i as u32];
+        if c == 0 { break; }
+        cg_write_byte(out, c);
+        i += 1;
+    }
+    cg_write_byte(out, 0x3A); // ':'
+    cg_nl(out);
+}
+
+// ── Code generator state ──────────────────────────────────
+
+struct CgI486 {
+    out:      CgOut,
+    ra:       RegAlloc,
+    blk:      *const IrBlock,
+    st:       *const SymbolTable,
+    fn_idx:   u8,
+    frame_sz: u16,
+}
+
+fn cg_i486_init(cg: *mut CgI486,
+                blk: *const IrBlock,
+                st:  *const SymbolTable,
+                fn_idx: u8,
+                frame_sz: u16) {
+    cg_out_init(&mut (*cg).out);
+    ra_init(&mut (*cg).ra, frame_sz);
+    (*cg).blk      = blk;
+    (*cg).st       = st;
+    (*cg).fn_idx   = fn_idx;
+    (*cg).frame_sz = frame_sz;
+}
+
+// ── Prologue / epilogue ───────────────────────────────────
+
+fn cg_emit_prologue(cg: *mut CgI486, frame_sz: u16) {
+    let out: *mut CgOut = &mut (*cg).out;
+    // push ebp
+    cg_write_str(out, &[0x70,0x75,0x73,0x68,0x20,0x65,0x62,0x70][0]);
+    cg_nl(out);
+    // mov ebp, esp
+    cg_write_str(out, &[0x6D,0x6F,0x76,0x20,0x65,0x62,0x70,0x2C,0x20,0x65,0x73,0x70][0]);
+    cg_nl(out);
+    // sub esp, frame_sz (if any locals)
+    if frame_sz > 0 {
+        cg_write_str(out, &[0x73,0x75,0x62,0x20,0x65,0x73,0x70,0x2C,0x20][0]);
+        cg_write_u16_hex(out, frame_sz);
+        cg_nl(out);
+    }
+    // push esi / push edi  (callee-saved)
+    cg_write_str(out, &[0x70,0x75,0x73,0x68,0x20,0x65,0x73,0x69][0]);
+    cg_nl(out);
+    cg_write_str(out, &[0x70,0x75,0x73,0x68,0x20,0x65,0x64,0x69][0]);
+    cg_nl(out);
+}
+
+fn cg_emit_epilogue(cg: *mut CgI486) {
+    let out: *mut CgOut = &mut (*cg).out;
+    // pop edi / pop esi
+    cg_write_str(out, &[0x70,0x6F,0x70,0x20,0x65,0x64,0x69][0]);
+    cg_nl(out);
+    cg_write_str(out, &[0x70,0x6F,0x70,0x20,0x65,0x73,0x69][0]);
+    cg_nl(out);
+    // mov esp, ebp
+    cg_write_str(out, &[0x6D,0x6F,0x76,0x20,0x65,0x73,0x70,0x2C,0x20,0x65,0x62,0x70][0]);
+    cg_nl(out);
+    // pop ebp
+    cg_write_str(out, &[0x70,0x6F,0x70,0x20,0x65,0x62,0x70][0]);
+    cg_nl(out);
+    // ret
+    cg_write_str(out, &[0x72,0x65,0x74][0]);
+    cg_nl(out);
+}
+
+// ── Register access helpers ───────────────────────────────
+
+fn cg_ensure_reg(cg: *mut CgI486, val: u8) -> u8 {
+    let reg: u8 = ra_get(&mut (*cg).ra, val);
+    if reg != REG_NONE { return reg; }
+    // Value spilled — allocate register and reload
+    // TODO: emit spill reload (same limitation as V30 generator)
+    return ra_alloc(&mut (*cg).ra, val);
+}
+
+fn cg_alloc_result(cg: *mut CgI486, val: u8) -> u8 {
+    return ra_alloc(&mut (*cg).ra, val);
+}
+
+// ── SETCC helper — the key 486 advantage ─────────────────
+// Maps IR comparison kind to the NASM SETcc mnemonic string.
+// SETCC is available from 386 onwards — no short-jump hack needed.
+
+fn cg_emit_setcc(out: *mut CgOut, ir_kind: u8, dst_reg8: u8) {
+    // Emit "setXX dst8"  where XX is the condition code
+    // "sete"  "setne"  "setl"  "setle"  "setg"  "setge"
+    // "setb"  "setbe"  "seta"  "setae"  (unsigned variants)
+    if ir_kind == IR_EQ   { cg_write_str(out, &[0x73,0x65,0x74,0x65,0x20][0]);  } // sete
+    else if ir_kind == IR_NEQ  { cg_write_str(out, &[0x73,0x65,0x74,0x6E,0x65,0x20][0]); } // setne
+    else if ir_kind == IR_LT   { cg_write_str(out, &[0x73,0x65,0x74,0x6C,0x20][0]);  } // setl
+    else if ir_kind == IR_LTE  { cg_write_str(out, &[0x73,0x65,0x74,0x6C,0x65,0x20][0]); } // setle
+    else if ir_kind == IR_GT   { cg_write_str(out, &[0x73,0x65,0x74,0x67,0x20][0]);  } // setg
+    else if ir_kind == IR_GTE  { cg_write_str(out, &[0x73,0x65,0x74,0x67,0x65,0x20][0]); } // setge
+    else if ir_kind == IR_LTU  { cg_write_str(out, &[0x73,0x65,0x74,0x62,0x20][0]);  } // setb
+    else if ir_kind == IR_LTEU { cg_write_str(out, &[0x73,0x65,0x74,0x62,0x65,0x20][0]); } // setbe
+    else if ir_kind == IR_GTU  { cg_write_str(out, &[0x73,0x65,0x74,0x61,0x20][0]);  } // seta
+    else if ir_kind == IR_GTEU { cg_write_str(out, &[0x73,0x65,0x74,0x61,0x65,0x20][0]); } // setae
+    else                       { cg_write_str(out, &[0x73,0x65,0x74,0x65,0x20][0]);  } // sete (fallback)
+    cg_reg8(out, dst_reg8);
+}
+
+// Map comparison IR kind to JCC mnemonic (for BRCOND)
+fn cg_emit_jcc(out: *mut CgOut, ir_kind: u8) {
+    if ir_kind == IR_EQ   { cg_write_str(out, &[0x6A,0x65,0x20][0]);  } // je
+    else if ir_kind == IR_NEQ  { cg_write_str(out, &[0x6A,0x6E,0x65,0x20][0]); } // jne
+    else if ir_kind == IR_LT   { cg_write_str(out, &[0x6A,0x6C,0x20][0]);  } // jl
+    else if ir_kind == IR_LTE  { cg_write_str(out, &[0x6A,0x6C,0x65,0x20][0]); } // jle
+    else if ir_kind == IR_GT   { cg_write_str(out, &[0x6A,0x67,0x20][0]);  } // jg
+    else if ir_kind == IR_GTE  { cg_write_str(out, &[0x6A,0x67,0x65,0x20][0]); } // jge
+    else if ir_kind == IR_LTU  { cg_write_str(out, &[0x6A,0x62,0x20][0]);  } // jb
+    else if ir_kind == IR_LTEU { cg_write_str(out, &[0x6A,0x62,0x65,0x20][0]); } // jbe
+    else if ir_kind == IR_GTU  { cg_write_str(out, &[0x6A,0x61,0x20][0]);  } // ja
+    else if ir_kind == IR_GTEU { cg_write_str(out, &[0x6A,0x61,0x65,0x20][0]); } // jae
+    else                       { cg_write_str(out, &[0x6A,0x65,0x20][0]);  } // je
+}
+
+// ── Cast emission ─────────────────────────────────────────
+
+fn cg_emit_cast(cg: *mut CgI486,
+                src_reg: u8, src_type: u8,
+                dst_reg: u8, dst_type: u8) {
+    let out: *mut CgOut = &mut (*cg).out;
+
+    // 486 has MOVZX and MOVSX — use them for clean zero/sign extension
+
+    // Zero-extension: u8 → u16/u32, u16 → u32
+    if ((src_type == TY_U8) | (src_type == TY_BOOL)) &
+       ((dst_type == TY_U16) | (dst_type == TY_U32) | (dst_type == TY_I32)) {
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x7A,0x78,0x20][0]); // "movzx "
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg8(out, src_reg);
+        cg_nl(out);
+        return;
+    }
+    if (src_type == TY_U16) &
+       ((dst_type == TY_U32) | (dst_type == TY_I32)) {
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x7A,0x78,0x20][0]); // "movzx "
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg16(out, src_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // Sign-extension: i8 → i16/i32, i16 → i32
+    if (src_type == TY_I8) &
+       ((dst_type == TY_I16) | (dst_type == TY_I32)) {
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x73,0x78,0x20][0]); // "movsx "
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg8(out, src_reg);
+        cg_nl(out);
+        return;
+    }
+    if (src_type == TY_I16) & (dst_type == TY_I32) {
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x73,0x78,0x20][0]); // "movsx "
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg16(out, src_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // Truncation: u32 → u16 → u8 (just use narrower register alias)
+    // No instruction needed — the value is already in the register.
+    // But we need to emit a MOV to put it in the right destination.
+    if src_reg != dst_reg {
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]); // "mov "
+        cg_reg_typed(out, dst_reg, dst_type);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, src_reg, src_type);
+        cg_nl(out);
+    }
+    // If src_reg == dst_reg, truncation is a no-op (just use narrower alias)
+}
+
+// ── Binary op helper ──────────────────────────────────────
+// Emits: mov dst, lhs \n op dst, rhs
+// The mnemonic string is passed as a null-terminated pointer.
+
+fn cg_emit_binop_rr(cg: *mut CgI486,
+                    mnem: *const u8,   // null-terminated mnemonic
+                    dst_reg: u8,
+                    lhs_reg: u8,
+                    rhs_reg: u8,
+                    type_id: u8) {
+    let out: *mut CgOut = &mut (*cg).out;
+    // mov dst, lhs
+    cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+    cg_reg_typed(out, dst_reg, type_id);
+    cg_write_str(out, &[0x2C,0x20][0]);
+    cg_reg_typed(out, lhs_reg, type_id);
+    cg_nl(out);
+    // op dst, rhs
+    cg_write_str(out, mnem);
+    cg_write_byte(out, 0x20); // space
+    cg_reg_typed(out, dst_reg, type_id);
+    cg_write_str(out, &[0x2C,0x20][0]);
+    cg_reg_typed(out, rhs_reg, type_id);
+    cg_nl(out);
+}
+
+// ── Instruction translator ────────────────────────────────
+
+fn cg_translate_instr(cg: *mut CgI486, instr_idx: u8) {
+    let out: *mut CgOut = &mut (*cg).out;
+    let instr: *const IrInstr = &(*(*cg).blk).instrs[instr_idx as u32];
+    let kind: u8 = (*instr).kind;
+
+    // ── IR_LABEL ─────────────────────────────────────────
+    if kind == IR_LABEL {
+        cg_label_name(out, (*cg).fn_idx, (*instr).a);
+        cg_write_byte(out, 0x3A); // ':'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LI ────────────────────────────────────────────
+    // On 486 all types fit cleanly in one register — no DX:EAX split.
+    if kind == IR_LI {
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+        let imm_lo: u16 = (*(*cg).blk).imms[instr_idx as u32].lo;
+        let imm_hi: u16 = (*(*cg).blk).imms[instr_idx as u32].hi;
+        let full_imm: u32 = ((imm_hi as u32) << 16) | (imm_lo as u32);
+
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]); // "mov "
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        if (type_id == TY_U32) | (type_id == TY_I32) | is_pointer_type(type_id) {
+            cg_write_u32_hex(out, full_imm);
+        } else {
+            cg_write_u16_hex(out, imm_lo);
+        }
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_MOV ───────────────────────────────────────────
+    if kind == IR_MOV {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, src_reg, type_id);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_FRAME_ADDR ────────────────────────────────────
+    // 486: use LEA with 32-bit EBP-relative addressing.
+    if kind == IR_FRAME_ADDR {
+        let offset: u16 = (((*instr).b as u16) << 8) | ((*instr).a as u16);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        cg_write_str(out, &[0x6C,0x65,0x61,0x20][0]); // "lea "
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20,0x5B,0x65,0x62,0x70,0x2D][0]); // ", [ebp-"
+        cg_write_u16_hex(out, offset);
+        cg_write_byte(out, 0x5D); // ']'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LOAD ──────────────────────────────────────────
+    // Flat addressing: [ptr_reg] with no segment override.
+    if kind == IR_LOAD {
+        let ptr_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let type_id: u8 = (*instr).b; // pointee type in b
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_size_prefix(out, type_id);
+        cg_write_byte(out, 0x5B); // '['
+        cg_reg32(out, ptr_reg);
+        cg_write_byte(out, 0x5D); // ']'
+        cg_nl(out);
+        // u8/u16 loads need zero-extension into the 32-bit register
+        if (type_id == TY_U8) | (type_id == TY_BOOL) {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x7A,0x78,0x20][0]); // "movzx "
+            cg_reg32(out, dst_reg);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg8(out, dst_reg);
+            cg_nl(out);
+        } else if type_id == TY_U16 {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x7A,0x78,0x20][0]); // "movzx "
+            cg_reg32(out, dst_reg);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg16(out, dst_reg);
+            cg_nl(out);
+        } else if type_id == TY_I8 {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x73,0x78,0x20][0]); // "movsx "
+            cg_reg32(out, dst_reg);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg8(out, dst_reg);
+            cg_nl(out);
+        } else if type_id == TY_I16 {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x73,0x78,0x20][0]); // "movsx "
+            cg_reg32(out, dst_reg);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg16(out, dst_reg);
+            cg_nl(out);
+        }
+        return;
+    }
+
+    // ── IR_STORE ─────────────────────────────────────────
+    if kind == IR_STORE {
+        let ptr_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let val_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let type_id: u8 = (*(*cg).blk).val_types[(*instr).b as u32].type_id;
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_size_prefix(out, type_id);
+        cg_write_byte(out, 0x5B); // '['
+        cg_reg32(out, ptr_reg);
+        cg_write_str(out, &[0x5D,0x2C,0x20][0]); // "], "
+        cg_reg_typed(out, val_reg, type_id);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_LOAD_FIELD ─────────────────────────────────────
+    if kind == IR_LOAD_FIELD {
+        let base_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let field_off: u16 = (((*instr).c as u16) << 8) | ((*instr).b as u16);
+        let type_id: u8 = (*instr).type_id;
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_size_prefix(out, type_id);
+        cg_write_byte(out, 0x5B); // '['
+        cg_reg32(out, base_reg);
+        cg_write_byte(out, 0x2B); // '+'
+        cg_write_u16_hex(out, field_off);
+        cg_write_byte(out, 0x5D); // ']'
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_STORE_FIELD ────────────────────────────────────
+    if kind == IR_STORE_FIELD {
+        let val_reg: u8 = cg_ensure_reg(cg, (*instr).dst); // val in dst slot
+        let base_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let field_off: u16 = (((*instr).c as u16) << 8) | ((*instr).b as u16);
+        let type_id: u8 = (*(*cg).blk).val_types[(*instr).dst as u32].type_id;
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_size_prefix(out, type_id);
+        cg_write_byte(out, 0x5B); // '['
+        cg_reg32(out, base_reg);
+        cg_write_byte(out, 0x2B); // '+'
+        cg_write_u16_hex(out, field_off);
+        cg_write_str(out, &[0x5D,0x2C,0x20][0]); // "], "
+        cg_reg_typed(out, val_reg, type_id);
+        cg_nl(out);
+        return;
+    }
+
+    // ── Arithmetic / bitwise binary ops ───────────────────
+    if (kind == IR_ADD) | (kind == IR_SUB) | (kind == IR_AND) |
+       (kind == IR_OR)  | (kind == IR_XOR) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+
+        let mnem: *const u8 = if kind == IR_ADD { &[0x61,0x64,0x64,0x00][0] }   // "add"
+                         else if kind == IR_SUB { &[0x73,0x75,0x62,0x00][0] }   // "sub"
+                         else if kind == IR_AND { &[0x61,0x6E,0x64,0x00][0] }   // "and"
+                         else if kind == IR_OR  { &[0x6F,0x72,0x00][0] }        // "or"
+                         else                   { &[0x78,0x6F,0x72,0x00][0] };  // "xor"
+
+        cg_emit_binop_rr(cg, mnem, dst_reg, lhs_reg, rhs_reg, type_id);
+        return;
+    }
+
+    // ── IR_SHL / IR_SHR / IR_SHRS ────────────────────────
+    // 486 still requires shift count in CL for register shifts,
+    // but we could also emit SHL reg, imm8 for immediate counts.
+    // We use the CL form for generality (count comes from a register).
+    if (kind == IR_SHL) | (kind == IR_SHR) | (kind == IR_SHRS) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+
+        // mov dst, lhs
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, lhs_reg, type_id);
+        cg_nl(out);
+
+        // move shift count to CL if not already there
+        if rhs_reg != REG_ECX {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x20,0x63,0x6C,0x2C,0x20][0]); // "mov cl, "
+            cg_reg8(out, rhs_reg);
+            cg_nl(out);
+        }
+
+        // shl/shr/sar dst, cl
+        if kind == IR_SHL {
+            cg_write_str(out, &[0x73,0x68,0x6C,0x20][0]); // "shl "
+        } else if kind == IR_SHRS {
+            cg_write_str(out, &[0x73,0x61,0x72,0x20][0]); // "sar "
+        } else {
+            cg_write_str(out, &[0x73,0x68,0x72,0x20][0]); // "shr "
+        }
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20,0x63,0x6C][0]); // ", cl"
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_MUL ───────────────────────────────────────────
+    // 486 has hardware IMUL with a 3-operand form: IMUL dst, lhs, rhs
+    // or the 2-operand: IMUL dst, src (dst = dst * src).
+    // We use the 2-operand form for signed MUL.
+    // For unsigned MUL we fall back to: MOV EAX, lhs / MUL rhs / MOV dst, EAX
+    if kind == IR_MUL {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+
+        if (type_id == TY_I8) | (type_id == TY_I16) | (type_id == TY_I32) {
+            // IMUL dst, lhs, rhs — 3-operand form (186+, certainly on 486)
+            // Actually IMUL dst, src (2-op) is simpler:
+            // mov dst, lhs / imul dst, rhs
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+            cg_reg_typed(out, dst_reg, type_id);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg_typed(out, lhs_reg, type_id);
+            cg_nl(out);
+            cg_write_str(out, &[0x69,0x6D,0x75,0x6C,0x20][0]); // "imul "
+            cg_reg_typed(out, dst_reg, type_id);
+            cg_write_str(out, &[0x2C,0x20][0]);
+            cg_reg_typed(out, rhs_reg, type_id);
+            cg_nl(out);
+        } else {
+            // Unsigned MUL: EAX = EAX * rhs; high 32 bits in EDX (discarded)
+            if lhs_reg != REG_EAX {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x20,0x65,0x61,0x78,0x2C,0x20][0]); // "mov eax, "
+                cg_reg_typed(out, REG_EAX, type_id);
+                cg_write_str(out, &[0x2C,0x20][0]);
+                cg_reg_typed(out, lhs_reg, type_id);
+                cg_nl(out);
+            }
+            cg_write_str(out, &[0x6D,0x75,0x6C,0x20][0]); // "mul "
+            cg_reg_typed(out, rhs_reg, type_id);
+            cg_nl(out);
+            if dst_reg != REG_EAX {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+                cg_reg_typed(out, dst_reg, type_id);
+                cg_write_str(out, &[0x2C,0x20,0x65,0x61,0x78][0]); // ", eax"
+                cg_nl(out);
+            }
+        }
+        return;
+    }
+
+    // ── IR_NEG ───────────────────────────────────────────
+    if kind == IR_NEG {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, src_reg, type_id);
+        cg_nl(out);
+        cg_write_str(out, &[0x6E,0x65,0x67,0x20][0]); // "neg "
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_NOT ───────────────────────────────────────────
+    if kind == IR_NOT {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let type_id: u8 = (*instr).type_id;
+        cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+        cg_reg_typed(out, dst_reg, type_id);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, src_reg, type_id);
+        cg_nl(out);
+        if type_id == TY_BOOL {
+            // xor dst8, 1  (toggle boolean)
+            cg_write_str(out, &[0x78,0x6F,0x72,0x20][0]);
+            cg_reg8(out, dst_reg);
+            cg_write_str(out, &[0x2C,0x20,0x31][0]); // ", 1"
+        } else {
+            cg_write_str(out, &[0x6E,0x6F,0x74,0x20][0]); // "not "
+            cg_reg_typed(out, dst_reg, type_id);
+        }
+        cg_nl(out);
+        return;
+    }
+
+    // ── Comparisons ───────────────────────────────────────
+    // 486 KEY DIFFERENCE: SETCC replaces the short-jump hack.
+    // Emit: cmp lhs, rhs / xor dst, dst / setCC dst8
+    // Then MOVZX to get a clean 32-bit boolean (0 or 1).
+    if (kind == IR_EQ)   | (kind == IR_NEQ)  |
+       (kind == IR_LT)   | (kind == IR_LTE)  |
+       (kind == IR_GT)   | (kind == IR_GTE)  |
+       (kind == IR_LTU)  | (kind == IR_LTEU) |
+       (kind == IR_GTU)  | (kind == IR_GTEU) {
+        let lhs_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let rhs_reg: u8 = cg_ensure_reg(cg, (*instr).b);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let cmp_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+
+        // cmp lhs, rhs
+        cg_write_str(out, &[0x63,0x6D,0x70,0x20][0]); // "cmp "
+        cg_reg_typed(out, lhs_reg, cmp_type);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg_typed(out, rhs_reg, cmp_type);
+        cg_nl(out);
+
+        // xor dst, dst  (clear to 0 — also sets ZF correctly)
+        cg_write_str(out, &[0x78,0x6F,0x72,0x20][0]);
+        cg_reg32(out, dst_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg32(out, dst_reg);
+        cg_nl(out);
+
+        // setCC dst8
+        cg_emit_setcc(out, kind, dst_reg);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_CAST ──────────────────────────────────────────
+    if kind == IR_CAST {
+        let src_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        let dst_reg: u8 = cg_alloc_result(cg, (*instr).dst);
+        let src_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+        let dst_type: u8 = (*instr).b;
+        cg_emit_cast(cg, src_reg, src_type, dst_reg, dst_type);
+        return;
+    }
+
+    // ── IR_JMP ───────────────────────────────────────────
+    if kind == IR_JMP {
+        cg_write_str(out, &[0x6A,0x6D,0x70,0x20][0]); // "jmp "
+        cg_label_name(out, (*cg).fn_idx, (*instr).a);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_BRCOND ────────────────────────────────────────
+    // Condition value is always a u8 bool (0 or 1) from a comparison.
+    // test cond, cond / jnz true_label / jmp false_label
+    if kind == IR_BRCOND {
+        let cond_reg: u8 = cg_ensure_reg(cg, (*instr).a);
+        cg_write_str(out, &[0x74,0x65,0x73,0x74,0x20][0]); // "test "
+        cg_reg8(out, cond_reg);
+        cg_write_str(out, &[0x2C,0x20][0]);
+        cg_reg8(out, cond_reg);
+        cg_nl(out);
+        cg_write_str(out, &[0x6A,0x6E,0x7A,0x20][0]); // "jnz "
+        cg_label_name(out, (*cg).fn_idx, (*instr).b);
+        cg_nl(out);
+        cg_write_str(out, &[0x6A,0x6D,0x70,0x20][0]); // "jmp "
+        cg_label_name(out, (*cg).fn_idx, (*instr).c);
+        cg_nl(out);
+        return;
+    }
+
+    // ── IR_CALL ──────────────────────────────────────────
+    if kind == IR_CALL {
+        let fn_idx: u8  = (*instr).a;
+        let arg_count: u8 = (*instr).b;
+        let arg_slot: u8  = (*instr).c;
+
+        // Push args 5+ right-to-left (each is 4 bytes on 486)
+        let mut ai: u8 = arg_count;
+        loop {
+            if ai <= 4 { break; }
+            ai -= 1;
+            let arg_val: u8 = (*(*cg).blk).arg_buf[(arg_slot + ai) as u32];
+            let arg_reg: u8 = cg_ensure_reg(cg, arg_val);
+            cg_write_str(out, &[0x70,0x75,0x73,0x68,0x20][0]); // "push "
+            cg_reg32(out, arg_reg);
+            cg_nl(out);
+        }
+
+        // Move first 4 args into EAX, EBX, ECX, EDX
+        let arg_regs: [u8; 4] = [REG_EAX, REG_EBX, REG_ECX, REG_EDX];
+        let mut ai2: u8 = 0;
+        loop {
+            if ai2 >= arg_count { break; }
+            if ai2 >= 4 { break; }
+            let arg_val: u8 = (*(*cg).blk).arg_buf[(arg_slot + ai2) as u32];
+            let arg_reg: u8 = cg_ensure_reg(cg, arg_val);
+            let target_reg: u8 = arg_regs[ai2 as u32];
+            if arg_reg != target_reg {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+                cg_reg32(out, target_reg);
+                cg_write_str(out, &[0x2C,0x20][0]);
+                cg_reg32(out, arg_reg);
+                cg_nl(out);
+            }
+            ai2 += 1;
+        }
+
+        // Emit the call
+        let fn_name: *const Name = &(*(*cg).st).fns[fn_idx as u32].name;
+        cg_write_str(out, &[0x63,0x61,0x6C,0x6C,0x20,0x66,0x6E,0x5F][0]); // "call fn_"
+        let mut ni: u8 = 0;
+        loop {
+            let c: u8 = (*fn_name).bytes[ni as u32];
+            if c == 0 { break; }
+            cg_write_byte(out, c);
+            ni += 1;
+        }
+        cg_nl(out);
+
+        // Caller cleans extra args from stack
+        if arg_count > 4 {
+            let extra: u8 = arg_count - 4;
+            cg_write_str(out, &[0x61,0x64,0x64,0x20,0x65,0x73,0x70,0x2C,0x20][0]); // "add esp, "
+            cg_write_u8_dec(out, extra * 4); // 4 bytes per arg on 486
+            cg_nl(out);
+        }
+
+        // Capture return value if needed (always in EAX on 486)
+        if (*instr).dst != IR_VAL_NONE {
+            let ret_type: u8 = (*instr).type_id;
+            let dst_reg: u8  = cg_alloc_result(cg, (*instr).dst);
+            if dst_reg != REG_EAX {
+                cg_write_str(out, &[0x6D,0x6F,0x76,0x20][0]);
+                cg_reg_typed(out, dst_reg, ret_type);
+                cg_write_str(out, &[0x2C,0x20][0]);
+                cg_reg_typed(out, REG_EAX, ret_type);
+                cg_nl(out);
+            }
+        }
+        return;
+    }
+
+    // ── IR_RET ───────────────────────────────────────────
+    if kind == IR_RET {
+        let val_reg: u8  = cg_ensure_reg(cg, (*instr).a);
+        let ret_type: u8 = (*(*cg).blk).val_types[(*instr).a as u32].type_id;
+        if val_reg != REG_EAX {
+            cg_write_str(out, &[0x6D,0x6F,0x76,0x20,0x65,0x61,0x78,0x2C,0x20][0]); // "mov eax, "
+            cg_reg_typed(out, val_reg, ret_type);
+            cg_nl(out);
+        }
+        cg_emit_epilogue(cg);
+        return;
+    }
+
+    // ── IR_RET_VOID ──────────────────────────────────────
+    if kind == IR_RET_VOID {
+        cg_emit_epilogue(cg);
+        return;
+    }
+}
+
+// ── Top-level function entry point ────────────────────────
+
+fn cg_i486_gen_fn(cg: *mut CgI486,
+                  fn_entry: *const FnEntry,
+                  blk: *const IrBlock) {
+    // Emit the NASM bits directive and function label
+    cg_write_str(&mut (*cg).out,
+                 &[0x5B,0x62,0x69,0x74,0x73,0x20,0x33,0x32,0x5D,0x0A][0]); // "[bits 32]\n"
+    cg_fn_label(&mut (*cg).out, (*cg).fn_idx, &(*fn_entry).name);
+    cg_emit_prologue(cg, (*cg).frame_sz);
+
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*blk).instr_count { break; }
+        cg_translate_instr(cg, i);
+        i += 1;
+    }
+}

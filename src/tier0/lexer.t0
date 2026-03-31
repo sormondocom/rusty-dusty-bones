@@ -1,0 +1,539 @@
+// lexer.t0
+// Tokenizer for the Tier 0 language.
+// Input:  pointer to source byte array + length
+// Output: one token at a time via lexer_peek / lexer_advance
+//
+// Design:
+// - One token lookahead (peeked field in Lexer struct)
+// - No dynamic allocation — all state in the Lexer struct
+// - Produces TOK_ERROR for unrecognised bytes (does not halt)
+// - Line numbers tracked for error messages
+
+// ── Token kinds ───────────────────────────────────────────
+
+// Literals
+const TOK_INT:        u8 = 0x01;
+const TOK_BOOL:       u8 = 0x02;
+const TOK_BYTE:       u8 = 0x03;
+
+// Identifier and keywords
+const TOK_IDENT:      u8 = 0x10;
+const TOK_FN:         u8 = 0x11;
+const TOK_STRUCT:     u8 = 0x12;
+const TOK_ENUM:       u8 = 0x13;
+const TOK_CONST:      u8 = 0x14;
+const TOK_EXTERN:     u8 = 0x15;
+const TOK_LET:        u8 = 0x16;
+const TOK_MUT:        u8 = 0x17;
+const TOK_IF:         u8 = 0x18;
+const TOK_ELSE:       u8 = 0x19;
+const TOK_LOOP:       u8 = 0x1A;
+const TOK_BREAK:      u8 = 0x1B;
+const TOK_MATCH:      u8 = 0x1C;
+const TOK_RETURN:     u8 = 0x1D;
+const TOK_AS:         u8 = 0x1E;
+const TOK_TRUE:       u8 = 0x1F;
+const TOK_FALSE:      u8 = 0x20;
+
+// Type keywords
+const TOK_U8:         u8 = 0x21;
+const TOK_U16:        u8 = 0x22;
+const TOK_U32:        u8 = 0x23;
+const TOK_I8:         u8 = 0x24;
+const TOK_I16:        u8 = 0x25;
+const TOK_I32:        u8 = 0x26;
+const TOK_BOOL_KW:    u8 = 0x27;   // keyword "bool", not the bool value
+
+// Single-character punctuation
+const TOK_LPAREN:     u8 = 0x30;
+const TOK_RPAREN:     u8 = 0x31;
+const TOK_LBRACE:     u8 = 0x32;
+const TOK_RBRACE:     u8 = 0x33;
+const TOK_LBRACKET:   u8 = 0x34;
+const TOK_RBRACKET:   u8 = 0x35;
+const TOK_SEMI:       u8 = 0x36;
+const TOK_COLON:      u8 = 0x37;
+const TOK_COMMA:      u8 = 0x38;
+const TOK_DOT:        u8 = 0x39;
+const TOK_STAR:       u8 = 0x3A;
+const TOK_BANG:       u8 = 0x3B;
+const TOK_AMP:        u8 = 0x3C;
+const TOK_CARET:      u8 = 0x3D;
+const TOK_TILDE:      u8 = 0x3E;
+const TOK_UNDERSCORE: u8 = 0x3F;
+
+// Multi-character operators
+const TOK_EQ:         u8 = 0x40;   // =
+const TOK_EQEQ:       u8 = 0x41;   // ==
+const TOK_FATARROW:   u8 = 0x42;   // =>
+const TOK_ARROW:      u8 = 0x43;   // ->
+const TOK_BANG_EQ:    u8 = 0x44;   // !=
+const TOK_LT:         u8 = 0x45;   // <
+const TOK_LTEQ:       u8 = 0x46;   // <=
+const TOK_LTLT:       u8 = 0x47;   // <<
+const TOK_LTLTEQ:     u8 = 0x48;   // <<=
+const TOK_GT:         u8 = 0x49;   // >
+const TOK_GTEQ:       u8 = 0x4A;   // >=
+const TOK_GTGT:       u8 = 0x4B;   // >>
+const TOK_GTGTEQ:     u8 = 0x4C;   // >>=
+const TOK_PLUS:       u8 = 0x4D;   // +
+const TOK_PLUSEQ:     u8 = 0x4E;   // +=
+const TOK_MINUS:      u8 = 0x4F;   // -
+const TOK_MINUSEQ:    u8 = 0x50;   // -=
+const TOK_SLASH:      u8 = 0x51;   // /
+const TOK_SLASHEQ:    u8 = 0x52;   // /=
+const TOK_PERCENT:    u8 = 0x53;   // %
+const TOK_PERCENTEQ:  u8 = 0x54;   // %=
+const TOK_STAREQ:     u8 = 0x55;   // *=
+const TOK_AMPEQ:      u8 = 0x56;   // &=
+const TOK_PIPEEQ:     u8 = 0x57;   // |=
+const TOK_CARETEQ:    u8 = 0x58;   // ^=
+const TOK_PIPE:       u8 = 0x59;   // |
+const TOK_PIPEPIPE:   u8 = 0x5A;   // ||
+const TOK_AMPAMP:     u8 = 0x5B;   // &&
+
+// Special
+const TOK_EOF:        u8 = 0xFE;
+const TOK_ERROR:      u8 = 0xFF;
+
+// ── Token struct ──────────────────────────────────────────
+// Only one value field is live at a time; kind says which.
+
+struct Token {
+    kind:     u8,
+    int_val:  u32,   // live when kind is TOK_INT or TOK_BYTE
+    name_val: Name,  // live when kind is TOK_IDENT
+    line:     u16,
+}
+
+// ── Keyword table ─────────────────────────────────────────
+
+const KW_COUNT: u8 = 22;
+
+struct KwEntry {
+    text: Name,
+    kind: u8,
+}
+
+struct KwTable {
+    entries: [KwEntry; 22],
+}
+
+// ── Lexer state ───────────────────────────────────────────
+
+struct Lexer {
+    src:      *const u8,
+    len:      u32,
+    pos:      u32,
+    line:     u16,
+    peeked:   Token,
+    has_peek: u8,
+    kw:       KwTable,
+}
+
+// ── External helpers ──────────────────────────────────────
+// Implemented in assembly per target.
+
+extern {
+    fn mem_copy(dst: *mut u8, src: *const u8, len: u8);
+    fn mem_zero(dst: *mut u8, len: u8);
+}
+
+// ── Character classification ──────────────────────────────
+
+fn is_digit(c: u8) -> bool {
+    return (c >= 0x30) & (c <= 0x39);
+}
+
+fn is_hex_digit(c: u8) -> bool {
+    if (c >= 0x30) & (c <= 0x39) { return true; }
+    if (c >= 0x41) & (c <= 0x46) { return true; }
+    if (c >= 0x61) & (c <= 0x66) { return true; }
+    return false;
+}
+
+fn is_alpha(c: u8) -> bool {
+    if (c >= 0x41) & (c <= 0x5A) { return true; }
+    if (c >= 0x61) & (c <= 0x7A) { return true; }
+    return false;
+}
+
+fn is_ident_start(c: u8) -> bool {
+    if is_alpha(c) { return true; }
+    return c == 0x5F;   // '_'
+}
+
+fn is_ident_cont(c: u8) -> bool {
+    if is_alpha(c)  { return true; }
+    if is_digit(c)  { return true; }
+    return c == 0x5F;
+}
+
+fn is_whitespace(c: u8) -> bool {
+    if c == 0x20 { return true; }   // space
+    if c == 0x09 { return true; }   // tab
+    if c == 0x0A { return true; }   // newline
+    if c == 0x0D { return true; }   // carriage return
+    return false;
+}
+
+fn hex_val(c: u8) -> u8 {
+    if (c >= 0x30) & (c <= 0x39) { return c - 0x30; }
+    if (c >= 0x41) & (c <= 0x46) { return c - 0x41 + 10; }
+    if (c >= 0x61) & (c <= 0x66) { return c - 0x61 + 10; }
+    return 0;
+}
+
+// ── Keyword table init ────────────────────────────────────
+// Populates keyword names as byte arrays.
+// No string literals in Tier 0 — we use byte arrays and mem_copy.
+
+fn name_from_lit(dst: *mut Name, src: *const u8, len: u8) {
+    mem_zero(&mut (*dst).bytes[0], 32);
+    mem_copy(&mut (*dst).bytes[0], src, len);
+}
+
+fn init_keywords(kw: *mut KwTable) {
+    let mut i: u8 = 0;
+
+    let kw_fn:     [u8; 2] = [0x66, 0x6E];                              // fn
+    let kw_struct: [u8; 6] = [0x73, 0x74, 0x72, 0x75, 0x63, 0x74];     // struct
+    let kw_enum:   [u8; 4] = [0x65, 0x6E, 0x75, 0x6D];                  // enum
+    let kw_const:  [u8; 5] = [0x63, 0x6F, 0x6E, 0x73, 0x74];           // const
+    let kw_extern: [u8; 6] = [0x65, 0x78, 0x74, 0x65, 0x72, 0x6E];     // extern
+    let kw_let:    [u8; 3] = [0x6C, 0x65, 0x74];                        // let
+    let kw_mut:    [u8; 3] = [0x6D, 0x75, 0x74];                        // mut
+    let kw_if:     [u8; 2] = [0x69, 0x66];                              // if
+    let kw_else:   [u8; 4] = [0x65, 0x6C, 0x73, 0x65];                  // else
+    let kw_loop:   [u8; 4] = [0x6C, 0x6F, 0x6F, 0x70];                  // loop
+    let kw_break:  [u8; 5] = [0x62, 0x72, 0x65, 0x61, 0x6B];           // break
+    let kw_match:  [u8; 5] = [0x6D, 0x61, 0x74, 0x63, 0x68];           // match
+    let kw_return: [u8; 6] = [0x72, 0x65, 0x74, 0x75, 0x72, 0x6E];     // return
+    let kw_as:     [u8; 2] = [0x61, 0x73];                              // as
+    let kw_true:   [u8; 4] = [0x74, 0x72, 0x75, 0x65];                  // true
+    let kw_false:  [u8; 5] = [0x66, 0x61, 0x6C, 0x73, 0x65];           // false
+    let kw_u8:     [u8; 2] = [0x75, 0x38];                              // u8
+    let kw_u16:    [u8; 3] = [0x75, 0x31, 0x36];                        // u16
+    let kw_u32:    [u8; 3] = [0x75, 0x33, 0x32];                        // u32
+    let kw_i8:     [u8; 2] = [0x69, 0x38];                              // i8
+    let kw_i16:    [u8; 3] = [0x69, 0x31, 0x36];                        // i16
+    let kw_i32:    [u8; 3] = [0x69, 0x33, 0x32];                        // i32
+    let kw_bool:   [u8; 4] = [0x62, 0x6F, 0x6F, 0x6C];                  // bool
+
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_fn[0],     2);
+    (*kw).entries[i as u32].kind = TOK_FN;      i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_struct[0], 6);
+    (*kw).entries[i as u32].kind = TOK_STRUCT;  i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_enum[0],   4);
+    (*kw).entries[i as u32].kind = TOK_ENUM;    i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_const[0],  5);
+    (*kw).entries[i as u32].kind = TOK_CONST;   i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_extern[0], 6);
+    (*kw).entries[i as u32].kind = TOK_EXTERN;  i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_let[0],    3);
+    (*kw).entries[i as u32].kind = TOK_LET;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_mut[0],    3);
+    (*kw).entries[i as u32].kind = TOK_MUT;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_if[0],     2);
+    (*kw).entries[i as u32].kind = TOK_IF;      i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_else[0],   4);
+    (*kw).entries[i as u32].kind = TOK_ELSE;    i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_loop[0],   4);
+    (*kw).entries[i as u32].kind = TOK_LOOP;    i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_break[0],  5);
+    (*kw).entries[i as u32].kind = TOK_BREAK;   i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_match[0],  5);
+    (*kw).entries[i as u32].kind = TOK_MATCH;   i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_return[0], 6);
+    (*kw).entries[i as u32].kind = TOK_RETURN;  i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_as[0],     2);
+    (*kw).entries[i as u32].kind = TOK_AS;      i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_true[0],   4);
+    (*kw).entries[i as u32].kind = TOK_TRUE;    i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_false[0],  5);
+    (*kw).entries[i as u32].kind = TOK_FALSE;   i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_u8[0],     2);
+    (*kw).entries[i as u32].kind = TOK_U8;      i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_u16[0],    3);
+    (*kw).entries[i as u32].kind = TOK_U16;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_u32[0],    3);
+    (*kw).entries[i as u32].kind = TOK_U32;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_i8[0],     2);
+    (*kw).entries[i as u32].kind = TOK_I8;      i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_i16[0],    3);
+    (*kw).entries[i as u32].kind = TOK_I16;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_i32[0],    3);
+    (*kw).entries[i as u32].kind = TOK_I32;     i += 1;
+    name_from_lit(&mut (*kw).entries[i as u32].text, &kw_bool[0],   4);
+    (*kw).entries[i as u32].kind = TOK_BOOL_KW;
+}
+
+// ── Core lexer internals ──────────────────────────────────
+
+fn lexer_current(lx: *const Lexer) -> u8 {
+    if (*lx).pos >= (*lx).len { return 0x00; }
+    return (*lx).src[(*lx).pos];
+}
+
+fn lexer_peek_byte(lx: *const Lexer) -> u8 {
+    let next: u32 = (*lx).pos + 1;
+    if next >= (*lx).len { return 0x00; }
+    return (*lx).src[next];
+}
+
+fn lexer_advance_byte(lx: *mut Lexer) {
+    if (*lx).pos < (*lx).len {
+        if (*lx).src[(*lx).pos] == 0x0A { (*lx).line += 1; }
+        (*lx).pos += 1;
+    }
+}
+
+fn skip_whitespace_and_comments(lx: *mut Lexer) {
+    loop {
+        let c: u8 = lexer_current(lx);
+        if is_whitespace(c) {
+            lexer_advance_byte(lx);
+        } else if c == 0x2F {
+            if lexer_peek_byte(lx) == 0x2F {
+                // Line comment: skip to end of line
+                loop {
+                    let cc: u8 = lexer_current(lx);
+                    if cc == 0x0A { break; }
+                    if cc == 0x00 { break; }
+                    lexer_advance_byte(lx);
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn lookup_keyword(kw: *const KwTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= KW_COUNT { return TOK_IDENT; }
+        if name_eq(name, &(*kw).entries[i as u32].text) {
+            return (*kw).entries[i as u32].kind;
+        }
+        i += 1;
+    }
+}
+
+fn read_ident_or_keyword(lx: *mut Lexer, tok: *mut Token) {
+    let mut n: u8 = 0;
+    mem_zero(&mut (*tok).name_val.bytes[0], 32);
+    loop {
+        let c: u8 = lexer_current(lx);
+        if !is_ident_cont(c) { break; }
+        if n < 31 {
+            (*tok).name_val.bytes[n as u32] = c;
+            n += 1;
+        }
+        // Silently truncate at 31 chars. Parser will report error
+        // if this causes a lookup failure.
+        lexer_advance_byte(lx);
+    }
+    (*tok).name_val.bytes[n as u32] = 0x00;
+    (*tok).kind = lookup_keyword(&(*lx).kw, &(*tok).name_val);
+}
+
+fn read_decimal(lx: *mut Lexer, tok: *mut Token) {
+    let mut val: u32 = 0;
+    loop {
+        let c: u8 = lexer_current(lx);
+        if !is_digit(c) { break; }
+        // Multiply by 10 using shifts: val*10 = (val<<3) + (val<<1)
+        // We avoid the * operator since MUL may not exist at Tier 0.
+        val = (val << 3) + (val << 1) + ((c - 0x30) as u32);
+        lexer_advance_byte(lx);
+    }
+    (*tok).kind    = TOK_INT;
+    (*tok).int_val = val;
+}
+
+fn read_hex(lx: *mut Lexer, tok: *mut Token) {
+    let mut val: u32 = 0;
+    loop {
+        let c: u8 = lexer_current(lx);
+        if !is_hex_digit(c) { break; }
+        val = (val << 4) | (hex_val(c) as u32);
+        lexer_advance_byte(lx);
+    }
+    (*tok).kind    = TOK_INT;
+    (*tok).int_val = val;
+}
+
+fn read_binary(lx: *mut Lexer, tok: *mut Token) {
+    let mut val: u32 = 0;
+    loop {
+        let c: u8 = lexer_current(lx);
+        if (c != 0x30) & (c != 0x31) { break; }
+        val = (val << 1) | ((c - 0x30) as u32);
+        lexer_advance_byte(lx);
+    }
+    (*tok).kind    = TOK_INT;
+    (*tok).int_val = val;
+}
+
+fn read_number(lx: *mut Lexer, tok: *mut Token) {
+    let c: u8 = lexer_current(lx);
+    if c == 0x30 {
+        let next: u8 = lexer_peek_byte(lx);
+        if next == 0x78 {
+            lexer_advance_byte(lx);
+            lexer_advance_byte(lx);
+            read_hex(lx, tok);
+            return;
+        }
+        if next == 0x62 {
+            lexer_advance_byte(lx);
+            lexer_advance_byte(lx);
+            read_binary(lx, tok);
+            return;
+        }
+    }
+    read_decimal(lx, tok);
+}
+
+fn read_byte_lit(lx: *mut Lexer, tok: *mut Token) {
+    // We've seen 'b'. Next must be apostrophe, then char, then apostrophe.
+    lexer_advance_byte(lx);   // consume 'b'
+    lexer_advance_byte(lx);   // consume opening '
+    let c: u8 = lexer_current(lx);
+    lexer_advance_byte(lx);   // consume the character byte
+    lexer_advance_byte(lx);   // consume closing ' (silently tolerate missing)
+    (*tok).kind    = TOK_BYTE;
+    (*tok).int_val = c as u32;
+}
+
+fn read_token_raw(lx: *mut Lexer) -> Token {
+    skip_whitespace_and_comments(lx);
+
+    let mut tok: Token = Token {
+        kind:     TOK_EOF,
+        int_val:  0,
+        name_val: Name { bytes: [0; 32] },
+        line:     (*lx).line,
+    };
+
+    if (*lx).pos >= (*lx).len {
+        return tok;
+    }
+
+    let c: u8 = lexer_current(lx);
+
+    // Identifier or keyword (including b'x' byte literals)
+    if is_ident_start(c) {
+        if (c == 0x62) & (lexer_peek_byte(lx) == 0x27) {
+            read_byte_lit(lx, &mut tok);
+            return tok;
+        }
+        read_ident_or_keyword(lx, &mut tok);
+        return tok;
+    }
+
+    // Number literal
+    if is_digit(c) {
+        read_number(lx, &mut tok);
+        return tok;
+    }
+
+    // Operator / punctuation
+    lexer_advance_byte(lx);
+    let next: u8 = lexer_current(lx);
+
+    if c == 0x3D {   // '='
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_EQEQ;     return tok; }
+        if next == 0x3E { lexer_advance_byte(lx); tok.kind = TOK_FATARROW;  return tok; }
+        tok.kind = TOK_EQ; return tok;
+    }
+    if c == 0x21 {   // '!'
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_BANG_EQ;  return tok; }
+        tok.kind = TOK_BANG; return tok;
+    }
+    if c == 0x2D {   // '-'
+        if next == 0x3E { lexer_advance_byte(lx); tok.kind = TOK_ARROW;    return tok; }
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_MINUSEQ;  return tok; }
+        tok.kind = TOK_MINUS; return tok;
+    }
+    if c == 0x3C {   // '<'
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_LTEQ;     return tok; }
+        if next == 0x3C {
+            lexer_advance_byte(lx);
+            if lexer_current(lx) == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_LTLTEQ; return tok; }
+            tok.kind = TOK_LTLT; return tok;
+        }
+        tok.kind = TOK_LT; return tok;
+    }
+    if c == 0x3E {   // '>'
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_GTEQ;     return tok; }
+        if next == 0x3E {
+            lexer_advance_byte(lx);
+            if lexer_current(lx) == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_GTGTEQ; return tok; }
+            tok.kind = TOK_GTGT; return tok;
+        }
+        tok.kind = TOK_GT; return tok;
+    }
+    if c == 0x2B { if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_PLUSEQ;    return tok; } tok.kind = TOK_PLUS;    return tok; }
+    if c == 0x2A { if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_STAREQ;    return tok; } tok.kind = TOK_STAR;    return tok; }
+    if c == 0x2F { if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_SLASHEQ;   return tok; } tok.kind = TOK_SLASH;   return tok; }
+    if c == 0x25 { if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_PERCENTEQ; return tok; } tok.kind = TOK_PERCENT; return tok; }
+    if c == 0x5E { if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_CARETEQ;   return tok; } tok.kind = TOK_CARET;   return tok; }
+    if c == 0x26 {
+        if next == 0x26 { lexer_advance_byte(lx); tok.kind = TOK_AMPAMP;  return tok; }
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_AMPEQ;   return tok; }
+        tok.kind = TOK_AMP; return tok;
+    }
+    if c == 0x7C {
+        if next == 0x7C { lexer_advance_byte(lx); tok.kind = TOK_PIPEPIPE; return tok; }
+        if next == 0x3D { lexer_advance_byte(lx); tok.kind = TOK_PIPEEQ;   return tok; }
+        tok.kind = TOK_PIPE; return tok;
+    }
+
+    // True single-character tokens
+    if c == 0x28 { tok.kind = TOK_LPAREN;     return tok; }
+    if c == 0x29 { tok.kind = TOK_RPAREN;     return tok; }
+    if c == 0x7B { tok.kind = TOK_LBRACE;     return tok; }
+    if c == 0x7D { tok.kind = TOK_RBRACE;     return tok; }
+    if c == 0x5B { tok.kind = TOK_LBRACKET;   return tok; }
+    if c == 0x5D { tok.kind = TOK_RBRACKET;   return tok; }
+    if c == 0x3B { tok.kind = TOK_SEMI;       return tok; }
+    if c == 0x3A { tok.kind = TOK_COLON;      return tok; }
+    if c == 0x2C { tok.kind = TOK_COMMA;      return tok; }
+    if c == 0x2E { tok.kind = TOK_DOT;        return tok; }
+    if c == 0x7E { tok.kind = TOK_TILDE;      return tok; }
+    if c == 0x5F { tok.kind = TOK_UNDERSCORE; return tok; }
+
+    tok.kind = TOK_ERROR;
+    return tok;
+}
+
+// ── Public interface ──────────────────────────────────────
+
+fn lexer_peek(lx: *mut Lexer) -> *const Token {
+    if (*lx).has_peek == 0 {
+        (*lx).peeked   = read_token_raw(lx);
+        (*lx).has_peek = 1;
+    }
+    return &(*lx).peeked;
+}
+
+fn lexer_advance(lx: *mut Lexer) -> Token {
+    if (*lx).has_peek == 1 {
+        (*lx).has_peek = 0;
+        return (*lx).peeked;
+    }
+    return read_token_raw(lx);
+}
+
+fn lexer_init(lx: *mut Lexer, src: *const u8, len: u32) {
+    (*lx).src      = src;
+    (*lx).len      = len;
+    (*lx).pos      = 0;
+    (*lx).line     = 1;
+    (*lx).has_peek = 0;
+    init_keywords(&mut (*lx).kw);
+}

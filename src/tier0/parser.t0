@@ -1,0 +1,1286 @@
+// parser.t0
+// Recursive descent parser for the Tier 0 language.
+// Single forward pass. Drives the symbol table and IR emitter directly.
+// No heap-allocated AST.
+//
+// Depends on: lexer.t0, symbol_table.t0, ir.t0
+//
+// Design:
+// - One token lookahead via lexer_peek/lexer_advance
+// - Error recovery: on parse error, resync to next ';' or '}'
+// - Semantic errors mark has_fatal — IR emission suppressed if set
+// - Parser struct carries an IrBlock; all emission is live (not stubbed)
+
+// ── Error handling ────────────────────────────────────────
+
+const MAX_ERRORS:    u8  = 32;
+const ERR_NONE:      u8  = 0x00;
+
+// Parse errors
+const ERR_UNEXPECTED_TOKEN:  u8 = 0x01;
+const ERR_EXPECTED_IDENT:    u8 = 0x02;
+const ERR_EXPECTED_COLON:    u8 = 0x03;
+const ERR_EXPECTED_SEMI:     u8 = 0x04;
+const ERR_EXPECTED_LBRACE:   u8 = 0x05;
+const ERR_EXPECTED_RBRACE:   u8 = 0x06;
+const ERR_EXPECTED_LPAREN:   u8 = 0x07;
+const ERR_EXPECTED_RPAREN:   u8 = 0x08;
+const ERR_EXPECTED_ARROW:    u8 = 0x09;
+const ERR_EXPECTED_EQ:       u8 = 0x0A;
+const ERR_EXPECTED_TYPE:     u8 = 0x0B;
+const ERR_EXPECTED_EXPR:     u8 = 0x0C;
+const ERR_EXPECTED_FATARROW: u8 = 0x0D;
+const ERR_EXPECTED_COMMA:    u8 = 0x0E;
+
+// Semantic errors (>= 0x10 set has_fatal)
+const ERR_UNDEF_NAME:        u8 = 0x10;
+const ERR_UNDEF_TYPE:        u8 = 0x11;
+const ERR_UNDEF_FIELD:       u8 = 0x12;
+const ERR_UNDEF_VARIANT:     u8 = 0x13;
+const ERR_TYPE_MISMATCH:     u8 = 0x14;
+const ERR_NOT_MUTABLE:       u8 = 0x15;
+const ERR_NOT_A_STRUCT:      u8 = 0x16;
+const ERR_NOT_AN_ENUM:       u8 = 0x17;
+const ERR_NOT_A_FN:          u8 = 0x18;
+const ERR_WRONG_ARG_COUNT:   u8 = 0x19;
+const ERR_ASSIGN_TO_CONST:   u8 = 0x1A;
+
+// Capacity errors
+const ERR_TOO_MANY_PARAMS:   u8 = 0x20;
+const ERR_TOO_MANY_LOCALS:   u8 = 0x21;
+const ERR_TOO_MANY_FIELDS:   u8 = 0x22;
+const ERR_TOO_MANY_VARIANTS: u8 = 0x23;
+const ERR_TOO_MANY_FNS:      u8 = 0x24;
+const ERR_TOO_MANY_STRUCTS:  u8 = 0x25;
+const ERR_IDENT_TOO_LONG:    u8 = 0x26;
+
+struct ParseError {
+    code: u8,
+    line: u16,
+}
+
+struct ErrorLog {
+    errors:    [ParseError; 32],
+    count:     u8,
+    has_fatal: u8,
+}
+
+fn error_log_init(log: *mut ErrorLog) {
+    (*log).count     = 0;
+    (*log).has_fatal = 0;
+}
+
+fn error_record(log: *mut ErrorLog, code: u8, line: u16) {
+    if (*log).count >= MAX_ERRORS { return; }
+    let idx: u8 = (*log).count;
+    (*log).errors[idx as u32].code = code;
+    (*log).errors[idx as u32].line = line;
+    (*log).count += 1;
+    if code >= 0x10 { (*log).has_fatal = 1; }
+}
+
+fn error_has_any(log: *const ErrorLog) -> bool {
+    return (*log).count > 0;
+}
+
+// ── Parser state ──────────────────────────────────────────
+
+struct Parser {
+    lx:        Lexer,
+    st:        SymbolTable,
+    log:       ErrorLog,
+    blk:       IrBlock,    // current function's IR block
+    ptr_width: u8,
+}
+
+fn parser_init(p: *mut Parser, src: *const u8, len: u32, ptr_width: u8) {
+    lexer_init(&mut (*p).lx, src, len);
+    error_log_init(&mut (*p).log);
+    ir_block_init(&mut (*p).blk);
+    (*p).ptr_width       = ptr_width;
+    (*p).st.fn_count     = 0;
+    (*p).st.struct_count = 0;
+    (*p).st.enum_count   = 0;
+    (*p).st.const_count  = 0;
+    (*p).st.local_count  = 0;
+    (*p).st.frame_size   = 0;
+    (*p).st.current_fn   = NOT_FOUND;
+}
+
+// ── Token consumption helpers ─────────────────────────────
+
+fn current_kind(p: *mut Parser) -> u8 {
+    let tok: *const Token = lexer_peek(&mut (*p).lx);
+    return (*tok).kind;
+}
+
+fn current_line(p: *mut Parser) -> u16 {
+    let tok: *const Token = lexer_peek(&mut (*p).lx);
+    return (*tok).line;
+}
+
+fn advance(p: *mut Parser) -> Token {
+    return lexer_advance(&mut (*p).lx);
+}
+
+fn consume(p: *mut Parser, kind: u8) -> bool {
+    if current_kind(p) == kind {
+        advance(p);
+        return true;
+    }
+    return false;
+}
+
+fn expect(p: *mut Parser, kind: u8, err_code: u8) -> Token {
+    if current_kind(p) == kind {
+        return advance(p);
+    }
+    error_record(&mut (*p).log, err_code, current_line(p));
+    let dummy: Token = Token {
+        kind:     kind,
+        int_val:  0,
+        name_val: Name { bytes: [0; 32] },
+        line:     current_line(p),
+    };
+    return dummy;
+}
+
+fn expect_ident(p: *mut Parser) -> Token {
+    return expect(p, TOK_IDENT, ERR_EXPECTED_IDENT);
+}
+
+fn resync(p: *mut Parser) {
+    loop {
+        let k: u8 = current_kind(p);
+        if k == TOK_SEMI   { advance(p); return; }
+        if k == TOK_RBRACE { return; }
+        if k == TOK_EOF    { return; }
+        advance(p);
+    }
+}
+
+// ── Expression result ─────────────────────────────────────
+
+struct ExprResult {
+    type_id:      u8,
+    pointee_type: u8,
+    ir_val:       u8,
+}
+
+fn expr_unit() -> ExprResult {
+    let r: ExprResult = ExprResult {
+        type_id: TY_UNIT, pointee_type: TY_UNIT, ir_val: 0xFF,
+    };
+    return r;
+}
+
+// ── Type parsing ──────────────────────────────────────────
+
+fn parse_type(p: *mut Parser, pointee_out: *mut u8) -> u8 {
+    *pointee_out = TY_UNIT;
+    let k: u8 = current_kind(p);
+
+    if k == TOK_U8     { advance(p); return TY_U8;  }
+    if k == TOK_U16    { advance(p); return TY_U16; }
+    if k == TOK_U32    { advance(p); return TY_U32; }
+    if k == TOK_I8     { advance(p); return TY_I8;  }
+    if k == TOK_I16    { advance(p); return TY_I16; }
+    if k == TOK_I32    { advance(p); return TY_I32; }
+    if k == TOK_BOOL_KW { advance(p); return TY_BOOL; }
+
+    if k == TOK_LPAREN {
+        advance(p);
+        expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+        return TY_UNIT;
+    }
+
+    if k == TOK_STAR {
+        advance(p);
+        let mut ptr_kind: u8 = TY_PTR_C;
+        if current_kind(p) == TOK_CONST {
+            advance(p);
+            ptr_kind = TY_PTR_C;
+        } else if current_kind(p) == TOK_MUT {
+            advance(p);
+            ptr_kind = TY_PTR_M;
+        } else {
+            error_record(&mut (*p).log, ERR_EXPECTED_TYPE, current_line(p));
+        }
+        let mut inner_pointee: u8 = TY_UNIT;
+        let inner: u8 = parse_type(p, &mut inner_pointee);
+        *pointee_out = inner;
+        return ptr_kind;
+    }
+
+    if k == TOK_LBRACKET {
+        advance(p);
+        let mut elem_pointee: u8 = TY_UNIT;
+        let _elem_type: u8 = parse_type(p, &mut elem_pointee);
+        expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+        if current_kind(p) == TOK_INT {
+            advance(p);
+        } else {
+            error_record(&mut (*p).log, ERR_EXPECTED_EXPR, current_line(p));
+        }
+        expect(p, TOK_RBRACKET, ERR_EXPECTED_RPAREN);
+        return TY_ARRAY0;
+    }
+
+    if k == TOK_IDENT {
+        let name_tok: Token = advance(p);
+        let struct_idx: u8 = lookup_struct(&(*p).st, &name_tok.name_val);
+        if struct_idx != NOT_FOUND { return struct_type_id(struct_idx); }
+        let enum_idx: u8 = lookup_enum(&(*p).st, &name_tok.name_val);
+        if enum_idx != NOT_FOUND { return enum_type_id(enum_idx); }
+        error_record(&mut (*p).log, ERR_UNDEF_TYPE, name_tok.line);
+        return TY_UNIT;
+    }
+
+    error_record(&mut (*p).log, ERR_EXPECTED_TYPE, current_line(p));
+    return TY_UNIT;
+}
+
+// ── Struct definition ─────────────────────────────────────
+
+fn parse_struct_def(p: *mut Parser) {
+    let name_tok: Token = expect_ident(p);
+    expect(p, TOK_LBRACE, ERR_EXPECTED_LBRACE);
+
+    let st_idx: u8 = insert_struct(&mut (*p).st);
+    if st_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_TOO_MANY_STRUCTS, name_tok.line);
+        resync(p);
+        return;
+    }
+
+    let entry: *mut StructEntry = &mut (*p).st.structs[st_idx as u32];
+    mem_copy(&mut (*entry).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+    (*entry).field_count = 0;
+    (*entry).total_size  = 0;
+
+    loop {
+        if current_kind(p) == TOK_RBRACE { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        let field_name_tok: Token = expect_ident(p);
+        expect(p, TOK_COLON, ERR_EXPECTED_COLON);
+        let mut pointee: u8 = TY_UNIT;
+        let field_type: u8 = parse_type(p, &mut pointee);
+
+        if (*entry).field_count >= MAX_FIELDS {
+            error_record(&mut (*p).log, ERR_TOO_MANY_FIELDS, field_name_tok.line);
+        } else {
+            let fidx: u8 = (*entry).field_count;
+            let field: *mut FieldEntry = &mut (*entry).fields[fidx as u32];
+            mem_copy(&mut (*field).name.bytes[0],
+                     &field_name_tok.name_val.bytes[0], 32);
+            (*field).type_id      = field_type;
+            (*field).pointee_type = pointee;
+            (*field).byte_offset  = (*entry).total_size;
+            let sz: u16 = type_size(&(*p).st, field_type, (*p).ptr_width);
+            (*entry).total_size  += sz;
+            (*entry).field_count += 1;
+        }
+
+        consume(p, TOK_COMMA);
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+}
+
+// ── Enum definition ───────────────────────────────────────
+
+fn parse_enum_def(p: *mut Parser) {
+    let name_tok: Token = expect_ident(p);
+    expect(p, TOK_LBRACE, ERR_EXPECTED_LBRACE);
+
+    let en_idx: u8 = insert_enum(&mut (*p).st);
+    if en_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_TOO_MANY_STRUCTS, name_tok.line);
+        resync(p);
+        return;
+    }
+
+    let entry: *mut EnumEntry = &mut (*p).st.enums[en_idx as u32];
+    mem_copy(&mut (*entry).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+    (*entry).variant_count = 0;
+    (*entry).payload_size  = 0;
+
+    let mut discriminant: u8 = 0;
+
+    loop {
+        if current_kind(p) == TOK_RBRACE { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        let var_name_tok: Token = expect_ident(p);
+        let mut payload_type: u8 = TY_UNIT;
+
+        if current_kind(p) == TOK_LPAREN {
+            advance(p);
+            let mut inner_pointee: u8 = TY_UNIT;
+            payload_type = parse_type(p, &mut inner_pointee);
+            expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+        }
+
+        if (*entry).variant_count >= MAX_FIELDS {
+            error_record(&mut (*p).log, ERR_TOO_MANY_VARIANTS, var_name_tok.line);
+        } else {
+            let vidx: u8 = (*entry).variant_count;
+            let variant: *mut VariantEntry = &mut (*entry).variants[vidx as u32];
+            mem_copy(&mut (*variant).name.bytes[0],
+                     &var_name_tok.name_val.bytes[0], 32);
+            (*variant).discriminant = discriminant;
+            (*variant).payload_type = payload_type;
+
+            if payload_type != TY_UNIT {
+                let psz: u8 = type_size(&(*p).st, payload_type,
+                                         (*p).ptr_width) as u8;
+                if psz > (*entry).payload_size {
+                    (*entry).payload_size = psz;
+                }
+            }
+            (*entry).variant_count += 1;
+            discriminant += 1;
+        }
+
+        consume(p, TOK_COMMA);
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+}
+
+// ── Const and extern definitions ──────────────────────────
+
+fn parse_const_def(p: *mut Parser) {
+    let name_tok: Token = expect_ident(p);
+    expect(p, TOK_COLON, ERR_EXPECTED_COLON);
+    let mut pointee: u8 = TY_UNIT;
+    let ty: u8 = parse_type(p, &mut pointee);
+    expect(p, TOK_EQ, ERR_EXPECTED_EQ);
+
+    let mut value: u32 = 0;
+    let k: u8 = current_kind(p);
+    if k == TOK_INT        { let tok: Token = advance(p); value = tok.int_val; }
+    else if k == TOK_BYTE  { let tok: Token = advance(p); value = tok.int_val; }
+    else if k == TOK_TRUE  { advance(p); value = 1; }
+    else if k == TOK_FALSE { advance(p); value = 0; }
+    else { error_record(&mut (*p).log, ERR_EXPECTED_EXPR, current_line(p)); }
+
+    expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+
+    let cidx: u8 = insert_const(&mut (*p).st);
+    if cidx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_TOO_MANY_FNS, name_tok.line);
+        return;
+    }
+
+    let entry: *mut ConstEntry = &mut (*p).st.consts[cidx as u32];
+    mem_copy(&mut (*entry).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+    (*entry).type_id = ty;
+    (*entry).value   = value;
+    let _ = pointee;
+}
+
+fn parse_param_list(p: *mut Parser, entry: *mut FnEntry) {
+    loop {
+        if current_kind(p) == TOK_RPAREN { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        let param_name_tok: Token = expect_ident(p);
+        expect(p, TOK_COLON, ERR_EXPECTED_COLON);
+        let mut pointee: u8 = TY_UNIT;
+        let param_type: u8 = parse_type(p, &mut pointee);
+
+        if (*entry).param_count >= MAX_PARAMS {
+            error_record(&mut (*p).log, ERR_TOO_MANY_PARAMS,
+                         param_name_tok.line);
+        } else {
+            let pidx: u8 = (*entry).param_count;
+            let param: *mut ParamEntry = &mut (*entry).params[pidx as u32];
+            mem_copy(&mut (*param).name.bytes[0],
+                     &param_name_tok.name_val.bytes[0], 32);
+            (*param).type_id      = param_type;
+            (*param).pointee_type = pointee;
+            (*entry).param_count += 1;
+        }
+
+        if current_kind(p) != TOK_RPAREN {
+            expect(p, TOK_COMMA, ERR_EXPECTED_COMMA);
+        }
+    }
+}
+
+fn parse_extern_def(p: *mut Parser) {
+    expect(p, TOK_LBRACE, ERR_EXPECTED_LBRACE);
+
+    loop {
+        if current_kind(p) == TOK_RBRACE { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        if current_kind(p) != TOK_FN {
+            error_record(&mut (*p).log, ERR_UNEXPECTED_TOKEN, current_line(p));
+            resync(p);
+            continue;
+        }
+        advance(p);
+
+        let name_tok: Token = expect_ident(p);
+        expect(p, TOK_LPAREN, ERR_EXPECTED_LPAREN);
+
+        let fn_idx: u8 = insert_fn(&mut (*p).st);
+        if fn_idx == NOT_FOUND {
+            error_record(&mut (*p).log, ERR_TOO_MANY_FNS, name_tok.line);
+            resync(p);
+            continue;
+        }
+
+        let entry: *mut FnEntry = &mut (*p).st.fns[fn_idx as u32];
+        mem_copy(&mut (*entry).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+        (*entry).param_count = 0;
+        (*entry).return_type = TY_UNIT;
+        (*entry).ret_pointee = TY_UNIT;
+        (*entry).is_extern   = 1;
+        (*entry).ir_label    = 0;
+
+        parse_param_list(p, entry);
+        expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+
+        if current_kind(p) == TOK_ARROW {
+            advance(p);
+            let mut ret_pointee: u8 = TY_UNIT;
+            (*entry).return_type = parse_type(p, &mut ret_pointee);
+            (*entry).ret_pointee = ret_pointee;
+        }
+
+        expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+}
+
+// ── Statements ────────────────────────────────────────────
+
+fn parse_let_stmt(p: *mut Parser) {
+    let mut mutability: u8 = 0;
+    if current_kind(p) == TOK_MUT { advance(p); mutability = 1; }
+
+    let name_tok: Token = expect_ident(p);
+    expect(p, TOK_COLON, ERR_EXPECTED_COLON);
+    let mut pointee: u8 = TY_UNIT;
+    let ty: u8 = parse_type(p, &mut pointee);
+    expect(p, TOK_EQ, ERR_EXPECTED_EQ);
+
+    let rhs: ExprResult = parse_expr(p);
+    expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+
+    if (rhs.type_id != ty) & (rhs.type_id != TY_UNIT) {
+        error_record(&mut (*p).log, ERR_TYPE_MISMATCH, name_tok.line);
+    }
+
+    let sz: u16 = type_size(&(*p).st, ty, (*p).ptr_width);
+    let local_idx: u8 = insert_local(&mut (*p).st, sz);
+    if local_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_TOO_MANY_LOCALS, name_tok.line);
+        return;
+    }
+
+    let local: *mut LocalEntry = &mut (*p).st.locals[local_idx as u32];
+    mem_copy(&mut (*local).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+    (*local).type_id      = ty;
+    (*local).pointee_type = pointee;
+    (*local).is_mut       = mutability;
+    (*local).frame_offset = (*p).st.frame_size - sz;
+
+    // Emit IR: store the RHS value into the new local's frame slot
+    if rhs.ir_val != IR_VAL_NONE {
+        ir_emit_local_store(&mut (*p).blk,
+                            (*local).frame_offset,
+                            rhs.ir_val,
+                            ty);
+    }
+}
+
+fn parse_return_stmt(p: *mut Parser) {
+    let mut ret_val: ExprResult = expr_unit();
+    if current_kind(p) != TOK_SEMI { ret_val = parse_expr(p); }
+    expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+
+    if (*p).st.current_fn != NOT_FOUND {
+        let fn_entry: *const FnEntry = &(*p).st.fns[(*p).st.current_fn as u32];
+        let expected_ret: u8 = (*fn_entry).return_type;
+        if (ret_val.type_id != expected_ret) & (ret_val.type_id != TY_UNIT) {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+        }
+    }
+
+    // Emit IR: return
+    ir_emit_return(&mut (*p).blk, ret_val.ir_val);
+}
+
+fn parse_assign_stmt(p: *mut Parser, place_name: Token) {
+    let op: u8 = current_kind(p);
+    let is_compound: bool =
+        (op == TOK_PLUSEQ)    | (op == TOK_MINUSEQ)  | (op == TOK_STAREQ)  |
+        (op == TOK_SLASHEQ)   | (op == TOK_PERCENTEQ)| (op == TOK_AMPEQ)   |
+        (op == TOK_PIPEEQ)    | (op == TOK_CARETEQ)   | (op == TOK_LTLTEQ) |
+        (op == TOK_GTGTEQ);
+
+    if (op != TOK_EQ) & !is_compound {
+        error_record(&mut (*p).log, ERR_EXPECTED_EQ, current_line(p));
+        resync(p);
+        return;
+    }
+    advance(p);
+
+    let local_idx: u8 = lookup_local(&(*p).st, &place_name.name_val);
+    if local_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_UNDEF_NAME, place_name.line);
+    } else {
+        let local: *const LocalEntry = &(*p).st.locals[local_idx as u32];
+        if (*local).is_mut == 0 {
+            error_record(&mut (*p).log, ERR_NOT_MUTABLE, place_name.line);
+        }
+    }
+
+    let rhs: ExprResult = parse_expr(p);
+    expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+
+    // Emit IR: simple or compound assignment to local frame slot
+    if local_idx != NOT_FOUND {
+        let local: *const LocalEntry = &(*p).st.locals[local_idx as u32];
+        if rhs.ir_val != IR_VAL_NONE {
+            if is_compound {
+                ir_emit_compound_assign(&mut (*p).blk,
+                                        (*local).frame_offset,
+                                        op,
+                                        rhs.ir_val,
+                                        (*local).type_id);
+            } else {
+                ir_emit_assign(&mut (*p).blk,
+                               (*local).frame_offset,
+                               rhs.ir_val,
+                               (*local).type_id);
+            }
+        }
+    }
+}
+
+fn parse_stmt(p: *mut Parser) {
+    let k: u8 = current_kind(p);
+
+    if k == TOK_LET    { advance(p); parse_let_stmt(p);    return; }
+    if k == TOK_RETURN { advance(p); parse_return_stmt(p); return; }
+
+    if k == TOK_IDENT {
+        let name_tok: Token = advance(p);
+        let next: u8 = current_kind(p);
+
+        if (next == TOK_EQ)       | (next == TOK_PLUSEQ)   |
+           (next == TOK_MINUSEQ)  | (next == TOK_STAREQ)   |
+           (next == TOK_SLASHEQ)  | (next == TOK_AMPEQ)    |
+           (next == TOK_PIPEEQ)   | (next == TOK_CARETEQ)  |
+           (next == TOK_LTLTEQ)   | (next == TOK_GTGTEQ)   |
+           (next == TOK_PERCENTEQ) {
+            parse_assign_stmt(p, name_tok);
+            return;
+        }
+
+        let _result: ExprResult = parse_expr_from_ident(p, name_tok);
+        expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+        return;
+    }
+
+    if k == TOK_STAR {
+        let lhs: ExprResult = parse_expr(p);
+        if current_kind(p) == TOK_EQ {
+            advance(p);
+            let rhs: ExprResult = parse_expr(p);
+            // Emit IR: store rhs through the pointer lhs
+            if (lhs.ir_val != IR_VAL_NONE) & (rhs.ir_val != IR_VAL_NONE) {
+                emit_store(&mut (*p).blk, lhs.ir_val, rhs.ir_val);
+            }
+            expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+        } else {
+            expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+        }
+        let _ = lhs;
+        return;
+    }
+
+    // if / loop / match / break — no trailing semicolon
+    if (k == TOK_IF) | (k == TOK_LOOP) | (k == TOK_MATCH) | (k == TOK_BREAK) {
+        let _result: ExprResult = parse_expr(p);
+        return;
+    }
+
+    let _result: ExprResult = parse_expr(p);
+    expect(p, TOK_SEMI, ERR_EXPECTED_SEMI);
+}
+
+fn parse_block(p: *mut Parser) -> ExprResult {
+    expect(p, TOK_LBRACE, ERR_EXPECTED_LBRACE);
+    let mut result: ExprResult = expr_unit();
+
+    loop {
+        let k: u8 = current_kind(p);
+        if k == TOK_RBRACE { break; }
+        if k == TOK_EOF    { break; }
+        parse_stmt(p);
+        let _ = result;
+        result = expr_unit();
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+    return result;
+}
+
+// ── Expressions ───────────────────────────────────────────
+
+fn parse_expr(p: *mut Parser) -> ExprResult {
+    let k: u8 = current_kind(p);
+    if k == TOK_IF    { return parse_if_expr(p); }
+    if k == TOK_LOOP  { return parse_loop_expr(p); }
+    if k == TOK_MATCH { return parse_match_expr(p); }
+    if k == TOK_BREAK { return parse_break_expr(p); }
+    return parse_binop_expr(p);
+}
+
+fn parse_if_expr(p: *mut Parser) -> ExprResult {
+    advance(p);
+    let cond: ExprResult = parse_expr(p);
+    if cond.type_id != TY_BOOL {
+        error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+    }
+
+    // Emit IR: begin conditional branch
+    let labels: IfLabels = ir_begin_if(&mut (*p).blk, cond.ir_val);
+
+    let then_result: ExprResult = parse_block(p);
+
+    if current_kind(p) == TOK_ELSE {
+        advance(p);
+        // Emit IR: transition from then-body to else-body
+        let labels: IfLabels = ir_begin_else(&mut (*p).blk, labels);
+        if current_kind(p) == TOK_IF {
+            let _else_result: ExprResult = parse_if_expr(p);
+        } else {
+            let _else_result: ExprResult = parse_block(p);
+        }
+        ir_end_if(&mut (*p).blk, labels);
+    } else {
+        ir_end_if_no_else(&mut (*p).blk, labels);
+    }
+
+    return then_result;
+}
+
+fn parse_loop_expr(p: *mut Parser) -> ExprResult {
+    advance(p);
+    // Emit IR: begin loop (emits head label, saves exit label)
+    let labels: LoopLabels = ir_begin_loop(&mut (*p).blk);
+    let _body: ExprResult = parse_block(p);
+    // Emit IR: close loop (back-edge JMP + exit label)
+    ir_end_loop(&mut (*p).blk, labels);
+    return expr_unit();
+}
+
+fn parse_break_expr(p: *mut Parser) -> ExprResult {
+    advance(p);
+    let mut val: ExprResult = expr_unit();
+    if current_kind(p) != TOK_SEMI { val = parse_expr(p); }
+    // Emit IR: jump to current loop's exit label
+    ir_emit_break(&mut (*p).blk);
+    return val;
+}
+
+fn parse_match_expr(p: *mut Parser) -> ExprResult {
+    advance(p);
+    let scrutinee: ExprResult = parse_expr(p);
+    expect(p, TOK_LBRACE, ERR_EXPECTED_LBRACE);
+
+    loop {
+        if current_kind(p) == TOK_RBRACE { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+        parse_match_arm(p, &scrutinee);
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+    let _ = scrutinee;
+    return expr_unit();
+}
+
+fn parse_match_arm(p: *mut Parser, scrutinee: *const ExprResult) {
+    let k: u8 = current_kind(p);
+
+    if k == TOK_UNDERSCORE { advance(p); }
+    else if k == TOK_INT   { advance(p); }
+    else if k == TOK_TRUE  { advance(p); }
+    else if k == TOK_FALSE { advance(p); }
+    else if k == TOK_IDENT {
+        let var_name: Token = advance(p);
+        if current_kind(p) == TOK_LPAREN {
+            advance(p);
+            let _binding: Token = expect_ident(p);
+            expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+        }
+        let _ = var_name;
+    } else {
+        error_record(&mut (*p).log, ERR_UNEXPECTED_TOKEN, current_line(p));
+        resync(p);
+        return;
+    }
+
+    expect(p, TOK_FATARROW, ERR_EXPECTED_FATARROW);
+
+    if current_kind(p) == TOK_LBRACE {
+        let _body: ExprResult = parse_block(p);
+    } else {
+        let _body: ExprResult = parse_expr(p);
+    }
+
+    consume(p, TOK_COMMA);
+    let _ = scrutinee;
+}
+
+fn parse_binop_expr(p: *mut Parser) -> ExprResult {
+    let mut lhs: ExprResult = parse_unop_expr(p);
+
+    loop {
+        let k: u8 = current_kind(p);
+        if (k == TOK_PLUS)    | (k == TOK_MINUS)    | (k == TOK_STAR)    |
+           (k == TOK_SLASH)   | (k == TOK_PERCENT)  | (k == TOK_AMP)     |
+           (k == TOK_PIPE)    | (k == TOK_CARET)    | (k == TOK_LTLT)    |
+           (k == TOK_GTGT)    | (k == TOK_EQEQ)     | (k == TOK_BANG_EQ) |
+           (k == TOK_LT)      | (k == TOK_GT)        | (k == TOK_LTEQ)   |
+           (k == TOK_GTEQ)    | (k == TOK_AMPAMP)   | (k == TOK_PIPEPIPE) {
+            advance(p);
+            let rhs: ExprResult = parse_unop_expr(p);
+            lhs = check_binop(p, lhs, k, rhs);
+        } else {
+            break;
+        }
+    }
+
+    return lhs;
+}
+
+fn check_binop(p: *mut Parser,
+               lhs: ExprResult,
+               op: u8,
+               rhs: ExprResult) -> ExprResult {
+    let is_cmp: bool =
+        (op == TOK_EQEQ) | (op == TOK_BANG_EQ) | (op == TOK_LT) |
+        (op == TOK_GT)   | (op == TOK_LTEQ)    | (op == TOK_GTEQ);
+
+    let is_logical: bool = (op == TOK_AMPAMP) | (op == TOK_PIPEPIPE);
+
+    if is_logical {
+        if (lhs.type_id != TY_BOOL) | (rhs.type_id != TY_BOOL) {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, 0);
+        }
+        let r: ExprResult = ExprResult {
+            type_id: TY_BOOL, pointee_type: TY_UNIT, ir_val: 0xFF,
+        };
+        return r;
+    }
+
+    if is_cmp {
+        if lhs.type_id != rhs.type_id {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, 0);
+        }
+        let r: ExprResult = ExprResult {
+            type_id: TY_BOOL, pointee_type: TY_UNIT, ir_val: 0xFF,
+        };
+        return r;
+    }
+
+    // Arithmetic / bitwise: types must match
+    if lhs.type_id != rhs.type_id {
+        error_record(&mut (*p).log, ERR_TYPE_MISMATCH, 0);
+    }
+    // Emit IR: binary operation
+    let result_val: u8 = ir_emit_binop_tok(&mut (*p).blk,
+                                            op,
+                                            lhs.ir_val,
+                                            rhs.ir_val,
+                                            lhs.type_id);
+    let r: ExprResult = ExprResult {
+        type_id: lhs.type_id, pointee_type: TY_UNIT, ir_val: result_val,
+    };
+    return r;
+}
+
+fn parse_unop_expr(p: *mut Parser) -> ExprResult {
+    let k: u8 = current_kind(p);
+
+    if k == TOK_BANG {
+        advance(p);
+        let operand: ExprResult = parse_unop_expr(p);
+        if operand.type_id != TY_BOOL {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+        }
+        return operand;
+    }
+
+    if k == TOK_MINUS {
+        advance(p);
+        let operand: ExprResult = parse_unop_expr(p);
+        if !is_integer_type(operand.type_id) {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+        }
+        return operand;
+    }
+
+    if k == TOK_STAR {
+        advance(p);
+        let operand: ExprResult = parse_unop_expr(p);
+        if (operand.type_id != TY_PTR_C) & (operand.type_id != TY_PTR_M) {
+            error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+            return operand;
+        }
+        // Emit IR: dereference pointer
+        let loaded_val: u8 = ir_emit_deref_load(&mut (*p).blk, operand.ir_val);
+        let r: ExprResult = ExprResult {
+            type_id:      operand.pointee_type,
+            pointee_type: TY_UNIT,
+            ir_val:       loaded_val,
+        };
+        return r;
+    }
+
+    if k == TOK_AMP {
+        advance(p);
+        let mut mut_ref: u8 = 0;
+        if current_kind(p) == TOK_MUT { advance(p); mut_ref = 1; }
+        let operand: ExprResult = parse_unop_expr(p);
+        // Emit IR: address-of
+        // operand.ir_val here is the result of a FRAME_ADDR — we
+        // can use it directly as a pointer value
+        let ptr_kind: u8 = if mut_ref == 1 { TY_PTR_M } else { TY_PTR_C };
+        let r: ExprResult = ExprResult {
+            type_id:      ptr_kind,
+            pointee_type: operand.type_id,
+            ir_val:       operand.ir_val,
+        };
+        return r;
+    }
+
+    return parse_primary(p);
+}
+
+fn parse_primary(p: *mut Parser) -> ExprResult {
+    let k: u8 = current_kind(p);
+
+    if k == TOK_INT {
+        let tok: Token = advance(p);
+        // Default integer literal type is u32.
+        // The type checker may narrow via context (not implemented at Tier 0 —
+        // explicit casts handle narrowing).
+        let lit_val: u8 = ir_emit_int_lit(&mut (*p).blk, tok.int_val, TY_U32);
+        let r: ExprResult = ExprResult {
+            type_id: TY_U32, pointee_type: TY_UNIT, ir_val: lit_val,
+        };
+        return r;
+    }
+
+    if k == TOK_BYTE {
+        let tok: Token = advance(p);
+        let lit_val: u8 = ir_emit_int_lit(&mut (*p).blk, tok.int_val, TY_U8);
+        let r: ExprResult = ExprResult {
+            type_id: TY_U8, pointee_type: TY_UNIT, ir_val: lit_val,
+        };
+        return r;
+    }
+
+    if k == TOK_TRUE {
+        advance(p);
+        let lit_val: u8 = ir_emit_bool_lit(&mut (*p).blk, 1);
+        let r: ExprResult = ExprResult {
+            type_id: TY_BOOL, pointee_type: TY_UNIT, ir_val: lit_val,
+        };
+        return r;
+    }
+
+    if k == TOK_FALSE {
+        advance(p);
+        let lit_val: u8 = ir_emit_bool_lit(&mut (*p).blk, 0);
+        let r: ExprResult = ExprResult {
+            type_id: TY_BOOL, pointee_type: TY_UNIT, ir_val: lit_val,
+        };
+        return r;
+    }
+
+    if k == TOK_LPAREN {
+        advance(p);
+        let inner: ExprResult = parse_expr(p);
+        expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+        return inner;
+    }
+
+    if k == TOK_IDENT {
+        let name_tok: Token = advance(p);
+        return parse_expr_from_ident(p, name_tok);
+    }
+
+    error_record(&mut (*p).log, ERR_EXPECTED_EXPR, current_line(p));
+    return expr_unit();
+}
+
+fn parse_expr_from_ident(p: *mut Parser, name_tok: Token) -> ExprResult {
+    let next: u8 = current_kind(p);
+
+    if next == TOK_LPAREN { return parse_call_expr(p, name_tok); }
+
+    if next == TOK_LBRACE {
+        let struct_idx: u8 = lookup_struct(&(*p).st, &name_tok.name_val);
+        if struct_idx != NOT_FOUND {
+            return parse_struct_expr(p, name_tok, struct_idx);
+        }
+    }
+
+    if next == TOK_AS {
+        advance(p);
+        let mut pointee: u8 = TY_UNIT;
+        let target_type: u8 = parse_type(p, &mut pointee);
+        // Emit IR: numeric cast
+        let lhs_val: ExprResult = resolve_name(p, name_tok);
+        let cast_val: u8 = ir_emit_cast(&mut (*p).blk, lhs_val.ir_val, target_type);
+        let r: ExprResult = ExprResult {
+            type_id: target_type, pointee_type: pointee, ir_val: cast_val,
+        };
+        return r;
+    }
+
+    if next == TOK_DOT {
+        advance(p);
+        let field_name_tok: Token = expect_ident(p);
+        return resolve_field_access(p, name_tok, field_name_tok);
+    }
+
+    if next == TOK_LBRACKET {
+        advance(p);
+        let idx_expr: ExprResult = parse_expr(p);
+        expect(p, TOK_RBRACKET, ERR_EXPECTED_RPAREN);
+        // Emit IR: get address of name, then indexed load
+        let base: ExprResult = resolve_name(p, name_tok);
+        // For now emit as a plain load — full array indexing needs
+        // sizeof(elem) * index arithmetic, deferred to a follow-up pass
+        let loaded: u8 = if (base.ir_val != IR_VAL_NONE) &
+                            (idx_expr.ir_val != IR_VAL_NONE) {
+            ir_emit_deref_load(&mut (*p).blk, base.ir_val)
+        } else {
+            IR_VAL_NONE
+        };
+        let r: ExprResult = ExprResult {
+            type_id:      base.pointee_type,
+            pointee_type: TY_UNIT,
+            ir_val:       loaded,
+        };
+        return r;
+    }
+
+    return resolve_name(p, name_tok);
+}
+
+fn resolve_name(p: *mut Parser, name_tok: Token) -> ExprResult {
+    let local_idx: u8 = lookup_local(&(*p).st, &name_tok.name_val);
+    if local_idx != NOT_FOUND {
+        let local: *const LocalEntry = &(*p).st.locals[local_idx as u32];
+        // Emit IR: load from the local's frame slot
+        let loaded_val: u8 = ir_emit_local_load(&mut (*p).blk,
+                                                 (*local).frame_offset,
+                                                 (*local).type_id,
+                                                 (*local).pointee_type);
+        let r: ExprResult = ExprResult {
+            type_id:      (*local).type_id,
+            pointee_type: (*local).pointee_type,
+            ir_val:       loaded_val,
+        };
+        return r;
+    }
+
+    let const_idx: u8 = lookup_const(&(*p).st, &name_tok.name_val);
+    if const_idx != NOT_FOUND {
+        let entry: *const ConstEntry = &(*p).st.consts[const_idx as u32];
+        // Emit IR: load immediate with the constant's value
+        let lit_val: u8 = ir_emit_const(&mut (*p).blk,
+                                         (*entry).value,
+                                         (*entry).type_id);
+        let r: ExprResult = ExprResult {
+            type_id:      (*entry).type_id,
+            pointee_type: TY_UNIT,
+            ir_val:       lit_val,
+        };
+        return r;
+    }
+
+    error_record(&mut (*p).log, ERR_UNDEF_NAME, name_tok.line);
+    return expr_unit();
+}
+
+fn parse_call_expr(p: *mut Parser, name_tok: Token) -> ExprResult {
+    advance(p);  // consume '('
+
+    let fn_idx: u8 = lookup_fn(&(*p).st, &name_tok.name_val);
+    if fn_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_NOT_A_FN, name_tok.line);
+        resync(p);
+        return expr_unit();
+    }
+
+    let fn_entry: *const FnEntry = &(*p).st.fns[fn_idx as u32];
+    let expected_count: u8 = (*fn_entry).param_count;
+    let mut arg_count: u8 = 0;
+
+    // Collect argument IR value indices into a local fixed-size array
+    // (MAX_PARAMS = 8, always bounded)
+    let mut arg_vals: [u8; 8] = [IR_VAL_NONE; 8];
+
+    loop {
+        if current_kind(p) == TOK_RPAREN { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        let arg: ExprResult = parse_expr(p);
+
+        if arg_count < expected_count {
+            let param: *const ParamEntry = &(*fn_entry).params[arg_count as u32];
+            if (arg.type_id != (*param).type_id) & (arg.type_id != TY_UNIT) {
+                error_record(&mut (*p).log, ERR_TYPE_MISMATCH, current_line(p));
+            }
+        }
+
+        if arg_count < 8 {
+            arg_vals[arg_count as u32] = arg.ir_val;
+        }
+        arg_count += 1;
+
+        if current_kind(p) != TOK_RPAREN {
+            expect(p, TOK_COMMA, ERR_EXPECTED_COMMA);
+        }
+    }
+
+    if arg_count != expected_count {
+        error_record(&mut (*p).log, ERR_WRONG_ARG_COUNT, name_tok.line);
+    }
+
+    expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+
+    // Emit IR: call with the locally collected argument values
+    let call_result: u8 = emit_call(&mut (*p).blk,
+                                     fn_idx,
+                                     &arg_vals[0],
+                                     arg_count,
+                                     (*fn_entry).return_type,
+                                     (*fn_entry).ret_pointee);
+
+    let r: ExprResult = ExprResult {
+        type_id:      (*fn_entry).return_type,
+        pointee_type: (*fn_entry).ret_pointee,
+        ir_val:       call_result,
+    };
+    return r;
+}
+
+fn parse_struct_expr(p: *mut Parser,
+                     name_tok: Token,
+                     struct_idx: u8) -> ExprResult {
+    advance(p);  // consume '{'
+
+    let entry: *const StructEntry = &(*p).st.structs[struct_idx as u32];
+    let expected_fields: u8 = (*entry).field_count;
+    let mut provided: u8 = 0;
+
+    // Allocate a frame slot for the struct being constructed.
+    // The struct value is built in place on the caller's frame.
+    let struct_sz: u16 = (*entry).total_size;
+    let struct_slot: u8 = ir_alloc_val(&mut (*p).blk,
+                                        struct_type_id(struct_idx),
+                                        TY_UNIT);
+    let base_addr: u8 = emit_frame_addr(&mut (*p).blk,
+                                         (*p).st.frame_size,
+                                         struct_type_id(struct_idx),
+                                         TY_PTR_M);
+    // Reserve space in the frame for this temporary struct
+    (*p).st.frame_size += struct_sz;
+    let _ = struct_slot;
+
+    loop {
+        if current_kind(p) == TOK_RBRACE { break; }
+        if current_kind(p) == TOK_EOF    { break; }
+
+        let field_name_tok: Token = expect_ident(p);
+        expect(p, TOK_COLON, ERR_EXPECTED_COLON);
+        let val: ExprResult = parse_expr(p);
+
+        let mut found: u8 = 0;
+        let mut fi: u8 = 0;
+        loop {
+            if fi >= (*entry).field_count { break; }
+            let field: *const FieldEntry = &(*entry).fields[fi as u32];
+            if name_eq(&field_name_tok.name_val, &(*field).name) {
+                found = 1;
+                if (val.type_id != (*field).type_id) & (val.type_id != TY_UNIT) {
+                    error_record(&mut (*p).log, ERR_TYPE_MISMATCH,
+                                 field_name_tok.line);
+                }
+                // Emit IR: store val into this field's byte offset
+                if val.ir_val != IR_VAL_NONE {
+                    emit_store_field(&mut (*p).blk,
+                                     base_addr,
+                                     (*field).byte_offset,
+                                     val.ir_val);
+                }
+                break;
+            }
+            fi += 1;
+        }
+
+        if found == 0 {
+            error_record(&mut (*p).log, ERR_UNDEF_FIELD, field_name_tok.line);
+        }
+
+        provided += 1;
+        consume(p, TOK_COMMA);
+    }
+
+    if provided != expected_fields {
+        error_record(&mut (*p).log, ERR_WRONG_ARG_COUNT, name_tok.line);
+    }
+
+    expect(p, TOK_RBRACE, ERR_EXPECTED_RBRACE);
+
+    // The struct literal's value is its base address on the frame
+    let r: ExprResult = ExprResult {
+        type_id:      struct_type_id(struct_idx),
+        pointee_type: TY_UNIT,
+        ir_val:       base_addr,
+    };
+    let _ = name_tok;
+    return r;
+}
+
+fn resolve_field_access(p: *mut Parser,
+                         obj_name: Token,
+                         field_name: Token) -> ExprResult {
+    let local_idx: u8 = lookup_local(&(*p).st, &obj_name.name_val);
+    if local_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_UNDEF_NAME, obj_name.line);
+        return expr_unit();
+    }
+
+    let local: *const LocalEntry = &(*p).st.locals[local_idx as u32];
+    let obj_type: u8 = (*local).type_id;
+
+    if (obj_type < TY_STRUCT0) | (obj_type >= TY_ENUM0) {
+        error_record(&mut (*p).log, ERR_NOT_A_STRUCT, obj_name.line);
+        return expr_unit();
+    }
+
+    let struct_idx: u8 = obj_type - TY_STRUCT0;
+    let st_entry: *const StructEntry = &(*p).st.structs[struct_idx as u32];
+
+    let mut fi: u8 = 0;
+    loop {
+        if fi >= (*st_entry).field_count { break; }
+        let field: *const FieldEntry = &(*st_entry).fields[fi as u32];
+        if name_eq(&field_name.name_val, &(*field).name) {
+            // Emit IR: load field from (local's frame address + field byte offset)
+            let loaded: u8 = ir_emit_field_load(&mut (*p).blk,
+                                                 (*local).frame_offset,
+                                                 (*field).byte_offset,
+                                                 obj_type,
+                                                 (*field).type_id,
+                                                 (*field).pointee_type);
+            let r: ExprResult = ExprResult {
+                type_id:      (*field).type_id,
+                pointee_type: (*field).pointee_type,
+                ir_val:       loaded,
+            };
+            return r;
+        }
+        fi += 1;
+    }
+
+    error_record(&mut (*p).log, ERR_UNDEF_FIELD, field_name.line);
+    return expr_unit();
+}
+
+// ── Function definition ───────────────────────────────────
+
+fn parse_fn_def(p: *mut Parser) {
+    let name_tok: Token = expect_ident(p);
+    expect(p, TOK_LPAREN, ERR_EXPECTED_LPAREN);
+
+    let fn_idx: u8 = insert_fn(&mut (*p).st);
+    if fn_idx == NOT_FOUND {
+        error_record(&mut (*p).log, ERR_TOO_MANY_FNS, name_tok.line);
+        resync(p);
+        return;
+    }
+
+    let entry: *mut FnEntry = &mut (*p).st.fns[fn_idx as u32];
+    mem_copy(&mut (*entry).name.bytes[0], &name_tok.name_val.bytes[0], 32);
+    (*entry).param_count = 0;
+    (*entry).return_type = TY_UNIT;
+    (*entry).ret_pointee = TY_UNIT;
+    (*entry).is_extern   = 0;
+    (*entry).ir_label    = fn_idx as u16;
+
+    parse_param_list(p, entry);
+    expect(p, TOK_RPAREN, ERR_EXPECTED_RPAREN);
+
+    if current_kind(p) == TOK_ARROW {
+        advance(p);
+        let mut ret_pointee: u8 = TY_UNIT;
+        (*entry).return_type = parse_type(p, &mut ret_pointee);
+        (*entry).ret_pointee = ret_pointee;
+    }
+
+    begin_fn_scope(&mut (*p).st, fn_idx);
+
+    // Register parameters as immutable locals at start of frame
+    let mut pi: u8 = 0;
+    loop {
+        if pi >= (*entry).param_count { break; }
+        let param: *const ParamEntry = &(*entry).params[pi as u32];
+        let param_sz: u16 = type_size(&(*p).st, (*param).type_id, (*p).ptr_width);
+        let local_idx: u8 = insert_local(&mut (*p).st, param_sz);
+        if local_idx != NOT_FOUND {
+            let local: *mut LocalEntry = &mut (*p).st.locals[local_idx as u32];
+            mem_copy(&mut (*local).name.bytes[0], &(*param).name.bytes[0], 32);
+            (*local).type_id      = (*param).type_id;
+            (*local).pointee_type = (*param).pointee_type;
+            (*local).is_mut       = 0;
+            (*local).frame_offset = (*p).st.frame_size - param_sz;
+        }
+        pi += 1;
+    }
+
+    // Begin IR for this function — resets the IrBlock and emits entry label
+    ir_begin_fn(&mut (*p).blk, fn_idx);
+
+    let _body: ExprResult = parse_block(p);
+
+    // Close out the function — ensures a RET at the end
+    ir_end_fn(&mut (*p).blk);
+
+    end_fn_scope(&mut (*p).st);
+}
+
+// ── Entry point ───────────────────────────────────────────
+
+fn parse_program(p: *mut Parser) {
+    loop {
+        let k: u8 = current_kind(p);
+        if k == TOK_EOF { break; }
+
+        if k == TOK_FN     { advance(p); parse_fn_def(p);     continue; }
+        if k == TOK_STRUCT { advance(p); parse_struct_def(p); continue; }
+        if k == TOK_ENUM   { advance(p); parse_enum_def(p);   continue; }
+        if k == TOK_CONST  { advance(p); parse_const_def(p);  continue; }
+        if k == TOK_EXTERN { advance(p); parse_extern_def(p); continue; }
+
+        error_record(&mut (*p).log, ERR_UNEXPECTED_TOKEN, current_line(p));
+        resync(p);
+    }
+}

@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Complete ISA Reference — ENIAC to WebAssembly</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #ffffff; --bg2: #f5f4ef; --bg3: #eceae3;
+    --text: #1a1a18; --text2: #5a5a56; --text3: #9a9890;
+    --border: rgba(0,0,0,0.12); --border2: rgba(0,0,0,0.22);
+    --accent: #3a3a38;
+    --success-bg: #eaf3de; --success-fg: #3b6d11;
+    --warn-bg: #faeeda;   --warn-fg: #854f0b;
+    --info-bg: #e6f1fb;   --info-fg: #185fa5;
+    --danger-bg: #fcebeb; --danger-fg: #a32d2d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1c1a; --bg2: #242422; --bg3: #2c2c2a;
+      --text: #e8e6de; --text2: #aaa89e; --text3: #6a6860;
+      --border: rgba(255,255,255,0.10); --border2: rgba(255,255,255,0.20);
+      --accent: #c8c6be;
+      --success-bg: #173404; --success-fg: #97c459;
+      --warn-bg: #412402;   --warn-fg: #ef9f27;
+      --info-bg: #042c53;   --info-fg: #85b7eb;
+      --danger-bg: #501313; --danger-fg: #f09595;
+    }
+  }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.6; }
+  header { padding: 2rem 2rem 1rem; border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 22px; font-weight: 500; margin-bottom: 0.25rem; }
+  header p { font-size: 13px; color: var(--text2); max-width: 700px; line-height: 1.6; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 0.75rem; font-size: 12px; color: var(--text2); align-items: center; }
+  .legend strong { color: var(--text); }
+  code.unk { font-family: monospace; font-size: 11px; color: var(--text3); font-style: italic; }
+  .controls { padding: 1rem 2rem; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; border-bottom: 1px solid var(--border); background: var(--bg2); position: sticky; top: 0; z-index: 10; }
+  .controls input { flex: 1; min-width: 200px; max-width: 360px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border2); background: var(--bg); color: var(--text); font-size: 13px; outline: none; }
+  .controls input:focus { border-color: var(--accent); }
+  .fbtn { padding: 4px 12px; border-radius: 20px; border: 1px solid var(--border2); background: var(--bg); color: var(--text2); font-size: 12px; cursor: pointer; white-space: nowrap; }
+  .fbtn.on { background: var(--accent); color: var(--bg); border-color: transparent; }
+  .count { font-size: 12px; color: var(--text3); margin-left: auto; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  thead th { position: sticky; top: 0; z-index: 5; background: var(--bg3); text-align: left; padding: 8px 10px; font-weight: 500; font-size: 11px; color: var(--text2); border-bottom: 1px solid var(--border2); white-space: nowrap; }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; line-height: 1.45; }
+  tr.hidden { display: none; }
+  tr.sec td { background: var(--bg3); font-weight: 600; font-size: 11px; color: var(--text2); padding: 6px 10px; border-top: 2px solid var(--border2); border-bottom: 1px solid var(--border2); letter-spacing: 0.02em; text-transform: uppercase; }
+  tr:not(.sec):hover td { background: var(--bg2); }
+  .arch { font-weight: 600; color: var(--text); font-size: 12px; }
+  .yr { font-size: 10px; color: var(--text3); margin-top: 1px; white-space: nowrap; }
+  .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 11px; color: var(--text2); }
+  .unk-cell { font-family: monospace; font-size: 10.5px; color: var(--text3); font-style: italic; }
+  .rec-cell { font-family: monospace; font-size: 10.5px; color: var(--text3); font-style: italic; }
+  .note { font-size: 11px; color: var(--text2); line-height: 1.55; max-width: 280px; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+  .t-cisc  { background: var(--warn-bg);    color: var(--warn-fg); }
+  .t-risc  { background: var(--info-bg);    color: var(--info-fg); }
+  .t-accum { background: var(--success-bg); color: var(--success-fg); }
+  .t-plug  { background: var(--danger-bg);  color: var(--danger-fg); }
+  .t-vliw  { background: var(--success-bg); color: var(--success-fg); }
+  .t-virt  { background: var(--bg3); color: var(--text2); border: 1px solid var(--border2); }
+  footer { padding: 1.5rem 2rem; font-size: 11px; color: var(--text3); border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Complete ISA Reference — ENIAC to WebAssembly</h1>
+  <p>Every major CPU instruction set architecture, from the earliest computing machines of the 1940s through modern ISAs. Where documentation is incomplete or lost, entries are marked honestly.</p>
+  <div class="legend">
+    <strong>Key:</strong>
+    <span><code class="unk">? unknown</code> — documented uncertainty or lost records</span>
+    <span><code class="unk">~ reconstructed</code> — inferred from surviving sources, not primary documentation</span>
+  </div>
+</header>
+
+<div class="controls">
+  <input type="text" id="q" placeholder="Search architecture, mnemonic, year, notes..." oninput="go()">
+  <button class="fbtn on" data-f="all" onclick="filt(this)">All eras</button>
+  <button class="fbtn" data-f="pioneer" onclick="filt(this)">Pre-1960</button>
+  <button class="fbtn" data-f="classic" onclick="filt(this)">1960–1979</button>
+  <button class="fbtn" data-f="modern" onclick="filt(this)">1980–present</button>
+  <span class="count" id="cnt"></span>
+</div>
+
+<div class="scroll">
+<table>
+<thead><tr>
+  <th style="min-width:140px">Architecture</th>
+  <th style="min-width:72px">Type</th>
+  <th style="min-width:110px">Move register</th>
+  <th style="min-width:110px">Load immediate</th>
+  <th style="min-width:100px">Add</th>
+  <th style="min-width:100px">Compare</th>
+  <th style="min-width:100px">Jump</th>
+  <th style="min-width:110px">Branch if zero</th>
+  <th style="min-width:110px">Call subroutine</th>
+  <th style="min-width:90px">Return</th>
+  <th style="min-width:110px">Load from mem</th>
+  <th style="min-width:110px">Store to mem</th>
+  <th style="min-width:110px">OS / system call</th>
+  <th style="min-width:280px">Notes &amp; certainty</th>
+</tr></thead>
+<tbody id="tb"></tbody>
+</table>
+</div>
+
+<footer>
+  Generated from research into primary and secondary sources. Pioneer-era entries draw on Cambridge EDSAC documentation, Columbia University IBM archives, Wikipedia, and academic computing history literature. Entries marked <em>~ reconstructed</em> are inferred from simulator documentation, contemporaneous papers, or secondary histories — not primary manuals. Entries marked <em>? unknown</em> reflect genuinely lost or undocumented information. Last updated March 2026.
+</footer>
+
+<script>
+const U = '<span class="unk-cell">? unknown</span>';
+const R = t => `<span class="rec-cell">~ ${t}</span>`;
+const M = t => `<span class="mono">${t}</span>`;
+
+const rows = [
+  { sec: "Pioneer era — 1940s to late 1950s", era: "pioneer" },
+  {
+    arch:"ENIAC", yr:"1945", type:"plug", era:"pioneer",
+    move:U, imm:U, add:R("accumulator wiring"), cmp:U, jmp:U, bez:U, call:U, ret:U,
+    load:R("switch / card input"), store:U, os:U,
+    note:"Not a stored-program machine. Programmed by physical rewiring of patch panels and setting ~6,000 switches. No instruction set in the modern sense. Decimal, not binary. First general-purpose electronic computer."
+  },
+  {
+    arch:"Manchester Baby (SSEM)", yr:"1948", type:"accum", era:"pioneer",
+    move:U, imm:R("load from store"), add:R("subtract only — no ADD instruction"), cmp:U,
+    jmp:R("JRP — jump relative"), bez:R("SKN — skip if negative"), call:U, ret:U,
+    load:R("LDN — load negated"), store:R("STO — store acc"), os:U,
+    note:"Only ~7 instructions. No addition — only subtraction (negate and subtract to add). First electronic stored-program run 21 Jun 1948. No subroutine mechanism. Details reconstructed from simulator documentation and Manchester archives."
+  },
+  {
+    arch:"Manchester Mark 1", yr:"1949", type:"accum", era:"pioneer",
+    move:U, imm:R("load from drum"), add:R("via accumulator"), cmp:U,
+    jmp:R("unconditional branch"), bez:R("conditional on accumulator"), call:U, ret:U,
+    load:R("load word"), store:R("store word"), os:U,
+    note:"30 instructions in final spec. 10-bit instruction words. B-lines (index registers) — pioneering feature. Specific mnemonics uncertain; programmers used manual binary with Alan Turing's base-32 teleprinter encoding for paper tape I/O."
+  },
+  {
+    arch:"EDSAC", yr:"1949", type:"accum", era:"pioneer",
+    move:U, imm:R("T n — clear accumulator and load"), add:M("A nS / A nL"),
+    cmp:U, jmp:M("E nS — jump if acc ≥ 0"), bez:M("G nS — jump if acc &lt; 0"),
+    call:R("subroutine via jump to address"), ret:R("via stored return address"),
+    load:M("T nS / T nL — transfer to acc"), store:M("U nS — unload acc"),
+    os:U,
+    note:"Single-letter mnemonics (A=add, T=transfer/load, U=store, E/G=branch). 5-bit instruction codes mapped to teleprinter characters. World's first assembler (May 1949, 31 words). S=short (17-bit), L=long (35-bit) operand suffix."
+  },
+  {
+    arch:"EDVAC", yr:"1951", type:"accum", era:"pioneer",
+    move:U, imm:U, add:R("4-address add instruction"), cmp:U,
+    jmp:R("conditional transfer"), bez:R("branch on sign bit"), call:U, ret:U,
+    load:R("load from mercury delay line"), store:U, os:U,
+    note:"4-address instruction format (op + 3 data addresses + 1 next-instruction address). Binary serial. 44-bit words, 1,024 word memory. Specific assembly mnemonics largely undocumented — programming done in numeric codes. Operational details sparse."
+  },
+  {
+    arch:"IAS Machine (Princeton)", yr:"1952", type:"accum", era:"pioneer",
+    move:U, imm:R("LOAD MQ — load multiplier-quotient"), add:M("ADD M(X)"),
+    cmp:U, jmp:M("JUMP M(X,0:19)"), bez:R("JUMP+ / JUMP- on accumulator sign"),
+    call:U, ret:U,
+    load:M("LOAD M(X)"), store:M("STOR M(X)"), os:U,
+    note:"Von Neumann's Princeton machine. 21 instructions. 40-bit words. Influenced dozens of copies: ILLIAC, MANIAC, JOHNNIAC, ORDVAC, AVIDAC, BESM. Two instructions packed per 40-bit word (left/right halves). Some mnemonics reconstructed."
+  },
+  {
+    arch:"UNIVAC I", yr:"1951", type:"accum", era:"pioneer",
+    move:R("register transfer ops"), imm:R("load literal"), add:R("A — add"),
+    cmp:R("compare"), jmp:R("branch"), bez:R("conditional branch"), call:U, ret:U,
+    load:R("load from tape / memory"), store:R("store"), os:R("supervisor call"),
+    note:"Betty Holberton's C-10 mnemonic code (1949) was the first ever mnemonic instruction system. Short Code (Mauchly 1949) was first interpreted language. Actual low-level assembly mnemonics fragmentary in surviving documentation. First US commercial computer."
+  },
+  {
+    arch:"IBM 701", yr:"1952", type:"accum", era:"pioneer",
+    move:U, imm:R("load constant into accumulator"), add:M("ADD"),
+    cmp:U, jmp:M("TRA — transfer"), bez:R("conditional TRA on accumulator"),
+    call:U, ret:U,
+    load:M("CLA — clear and add (loads by adding to zero)"), store:M("STO"),
+    os:U,
+    note:"IBM's first scientific computer. 18-bit single-address instructions. 36-bit words. Fixed-point only. 33 instructions. CLA (clear and add) is the primary load mechanism. No hardware subroutine call — return addresses stored manually."
+  },
+  {
+    arch:"IBM 650", yr:"1954", type:"accum", era:"pioneer",
+    move:U, imm:M("RAL — reset add lower"), add:M("AU — add to upper acc"),
+    cmp:U, jmp:M("BRD n — branch on digit"), bez:M("BRZ — branch if acc zero"),
+    call:U, ret:U,
+    load:M("RAL — reset add lower"), store:M("STU — store upper"), os:U,
+    note:"Decimal (not binary) drum memory computer. Most widely installed computer of the 1950s — over 2,000 units. 2-address instruction format. SOAP assembler. No hardware subroutine call."
+  },
+  {
+    arch:"IBM 704", yr:"1954", type:"accum", era:"pioneer",
+    move:U, imm:M("LXA — load index from address"), add:M("FAD — floating add"),
+    cmp:M("CAS — compare accumulator with storage"), jmp:M("TRA — transfer"),
+    bez:M("TZE — transfer if accumulator zero"), call:R("TRA + store PC manually"), ret:R("stored return address"),
+    load:M("CLA — clear and add"), store:M("STO — store accumulator"), os:U,
+    note:"First IBM machine with floating-point hardware and index registers. FORTRAN first compiled here (1956). LISP first implemented here (1958). Index registers subtracted from base address (not added) — unusual design. Type A and B instruction formats."
+  },
+  {
+    arch:"IBM 709 / 7090 / 7094", yr:"1958–1962", type:"accum", era:"pioneer",
+    move:U, imm:M("LXA"), add:M("FAD / ADD"), cmp:M("CAS"),
+    jmp:M("TRA"), bez:M("TZE"), call:R("TRA + stored return address"), ret:R("indirect TRA"),
+    load:M("CLA"), store:M("STO"), os:M("IOCP — channel program"),
+    note:"709 added overlapped I/O and indirect addressing to 704. 7090 was transistorized. 7094 added 7 index registers. FAP assembler. First commercially available hardware emulator (709 emulating 704). Upward compatible from 704."
+  },
+  {
+    arch:"Ferranti Mark 1", yr:"1951", type:"accum", era:"pioneer",
+    move:U, imm:R("load from drum"), add:R("via accumulator"), cmp:U,
+    jmp:R("unconditional"), bez:R("conditional on accumulator"), call:U, ret:U,
+    load:R("load instruction"), store:R("store instruction"), os:U,
+    note:"Commercial version of Manchester Mark 1. World's first commercially delivered stored-program computer (Feb 1951). Alan Turing wrote the programming manual. Turing's base-32 encoding for input. Specific mnemonics not well documented in accessible sources."
+  },
+  {
+    arch:"LEO I", yr:"1951", type:"accum", era:"pioneer",
+    move:U, imm:U, add:R("add"), cmp:U, jmp:R("branch"), bez:R("conditional"), call:U, ret:U,
+    load:R("load"), store:R("store"), os:U,
+    note:"Lyons Electronic Office — first business computer, used for payroll and inventory at J. Lyons & Co. tea company. Based on EDSAC design. Instruction set closely derived from EDSAC but exact mnemonics not widely documented."
+  },
+  {
+    arch:"Pilot ACE", yr:"1950", type:"accum", era:"pioneer",
+    move:U, imm:U, add:R("add to accumulator"), cmp:U,
+    jmp:R("conditional transfer"), bez:R("branch on sign"), call:U, ret:U,
+    load:R("load from delay line"), store:U, os:U,
+    note:"Alan Turing's NPL design, implemented by others. Mercury delay line memory with unusual timing-aware instruction format (instructions included timing offsets for the delay line's recirculation). Specific mnemonics largely lost."
+  },
+
+  { sec: "Classic era — 1960s and 1970s", era: "classic" },
+  {
+    arch:"IBM System/360", yr:"1964", type:"cisc", era:"classic",
+    move:M("LR R1,R2"), imm:M("LHI R1,42"), add:M("AR R1,R2"), cmp:M("CR R1,R2"),
+    jmp:M("BC 15,label"), bez:M("BZ label"), call:M("BALR R14,R15"), ret:M("BCR 15,R14"),
+    load:M("L R1,0(R2)"), store:M("ST R1,0(R2)"), os:M("SVC n"),
+    note:"Foundational — unified IBM product line for first time across price points. 16 GPRs, 32-bit. Variable-length instructions (2/4/6 bytes). Condition codes in PSW. Direct ancestor of z/Architecture still running today. Unix, COBOL, FORTRAN all ran here."
+  },
+  {
+    arch:"PDP-8", yr:"1965", type:"accum", era:"classic",
+    move:R("via accumulator — no direct MOV"), imm:M("TAD literal"),
+    add:M("TAD — two's complement add to AC"), cmp:M("SZA / SMA / SPA — skip tests"),
+    jmp:M("JMP addr"), bez:M("SZA — skip if AC = 0"), call:M("JMS — jump to subroutine"),
+    ret:M("JMP I subr_addr — indirect return"),
+    load:M("TAD / AND — load via add"), store:M("DCA — deposit and clear AC"),
+    os:M("IOT device,function"),
+    note:"12-bit minicomputer. Only 8 base instructions — extraordinarily minimal. AC (accumulator) central to all operations. JMS stores return address at the target location, then executes target+1. Widely used in labs, education, and early terminals."
+  },
+  {
+    arch:"PDP-11", yr:"1970", type:"cisc", era:"classic",
+    move:M("MOV src,dst"), imm:M("MOV #42,R0"), add:M("ADD src,dst"), cmp:M("CMP src,dst"),
+    jmp:M("JMP dst"), bez:M("BEQ label"), call:M("JSR R7,proc"), ret:M("RTS R7"),
+    load:M("MOV @(R1),R0"), store:M("MOV R0,@(R1)"), os:M("EMT / TRAP n"),
+    note:"Highly orthogonal CISC — any instruction with any addressing mode. 8 GPRs where R7=PC, R6=SP — exposed and usable directly. Unix first developed on PDP-11. Influenced VAX, 68k, and many subsequent designs."
+  },
+  {
+    arch:"CDC 6600", yr:"1964", type:"risc", era:"classic",
+    move:M("BX i,j — move Xj to Xi"), imm:M("BX i,K — load constant K"),
+    add:M("DX i,j,k — floating add"), cmp:U,
+    jmp:M("JP K — unconditional jump"), bez:M("ZR Xj,K — branch if Xj = 0"),
+    call:U, ret:U,
+    load:M("BX i,Xj — load X register"), store:M("MX i,Xj — store to memory"),
+    os:U,
+    note:"Seymour Cray's first supercomputer. 10 parallel functional units. 60-bit words. Central processor has no integer multiply/divide — done in floating point. Separate PPUs (peripheral processors) handle all I/O. Scoreboard for hazard detection."
+  },
+  {
+    arch:"Burroughs B5000", yr:"1961", type:"cisc", era:"classic",
+    move:U, imm:U, add:R("OPDC — stack push and add"), cmp:U,
+    jmp:R("branch"), bez:R("conditional branch"), call:R("CALL operator"), ret:R("RETURN operator"),
+    load:R("LOAD"), store:R("STORE"), os:R("privileged instructions"),
+    note:"Stack architecture — no general-purpose registers visible to programmer. Hardware designed to directly execute ALGOL. Tagged memory (each word carries a type descriptor). Influenced Java VM and later stack machines. Mnemonics not widely preserved."
+  },
+  {
+    arch:"DEC VAX-11", yr:"1977", type:"cisc", era:"classic",
+    move:M("MOVL R0,R1"), imm:M("MOVL #42,R0"), add:M("ADDL2 R1,R0"), cmp:M("CMPL R0,R1"),
+    jmp:M("JMP (R0)"), bez:M("BEQL label"), call:M("CALLG arglist,proc"), ret:M("RET"),
+    load:M("MOVL @(R1),R0"), store:M("MOVL R0,@(R1)"), os:M("CHMK #n"),
+    note:"Extremely orthogonal — almost any instruction works with almost any addressing mode. R15=PC, R14=SP, R13=FP. Complex instructions include POLY (polynomial evaluation), EDITPC (BCD editing). VMS operating system. Legacy systems still running."
+  },
+  {
+    arch:"Motorola 6800", yr:"1974", type:"accum", era:"classic",
+    move:M("TAB — transfer A to B"), imm:M("LDAA #42"), add:M("ADDA / ADDB"),
+    cmp:M("CMPA"), jmp:M("JMP addr"), bez:M("BEQ label"),
+    call:M("JSR addr"), ret:M("RTS"),
+    load:M("LDAA addr"), store:M("STAA addr"), os:M("SWI — software interrupt"),
+    note:"Two 8-bit accumulators (A and B), 16-bit index register. Big-endian. Direct ancestor of 6809 and 68HC11. The 6502 was designed by engineers who left Motorola after disagreements over this chip's pricing. Used in S-100 and early hobbyist systems."
+  },
+  {
+    arch:"Intel 8080", yr:"1974", type:"cisc", era:"classic",
+    move:M("MOV A,B"), imm:M("MVI A,42"), add:M("ADD B"), cmp:M("CMP B"),
+    jmp:M("JMP addr"), bez:M("JZ addr"), call:M("CALL addr"), ret:M("RET"),
+    load:M("LDA addr"), store:M("STA addr"), os:M("RST n — restart vector"),
+    note:"Accumulator-centric 8-bit. 7 byte registers + accumulator A. Register pairs BC, DE, HL for 16-bit operations. Z80 is a superset. CP/M ecosystem. Basis for most 8-bit personal computers of the late 1970s."
+  },
+  {
+    arch:"Zilog Z80", yr:"1976", type:"cisc", era:"classic",
+    move:M("LD A,B"), imm:M("LD A,42"), add:M("ADD A,B"), cmp:M("CP B"),
+    jmp:M("JP label"), bez:M("JP Z,label"), call:M("CALL label"), ret:M("RET"),
+    load:M("LD A,(HL)"), store:M("LD (HL),A"), os:M("RST 5 — CP/M"),
+    note:"8080 superset with extensive additions. Shadow register set (AF', BC', DE', HL' via EXX). Two index registers (IX, IY). Block move instructions (LDIR, CPIR). ZX Spectrum, MSX, CP/M computers. Still manufactured today (eZ80)."
+  },
+  {
+    arch:"MOS 6502", yr:"1975", type:"accum", era:"classic",
+    move:M("TAX / TAY / TXA / TYA — between A, X, Y only"), imm:M("LDA #42"),
+    add:M("ADC #val — add with carry"), cmp:M("CMP #val"),
+    jmp:M("JMP label"), bez:M("BEQ label"), call:M("JSR label"), ret:M("RTS"),
+    load:M("LDA addr"), store:M("STA addr"), os:M("BRK — software interrupt"),
+    note:"Only 3 registers (A, X, Y). No general MOV — use load/store sequences. Zero page ($00-$FF) addressing is faster. Apple II, NES, Commodore 64, BBC Micro, Atari 2600/800. Hardware stack fixed at $0100-$01FF, 8 deep. Designed by ex-Motorola team."
+  },
+  {
+    arch:"Honeywell / GE-645", yr:"1966", type:"cisc", era:"classic",
+    move:U, imm:U, add:R("add to accumulator"), cmp:U,
+    jmp:R("transfer"), bez:R("conditional transfer"), call:U, ret:U,
+    load:R("load accumulator"), store:R("store accumulator"), os:U,
+    note:"GE-645 variant hosted the first Multics operating system (1969). Used heavily by US government agencies and universities. Instruction set details fragmentary outside specialist archives. Became Honeywell 6000 series."
+  },
+
+  { sec: "Modern era — 1980s to present", era: "modern" },
+  {
+    arch:"x86 (8086 / NEC V30)", yr:"1978 / 1982", type:"cisc", era:"modern",
+    move:M("MOV ax,bx"), imm:M("MOV ax,42"), add:M("ADD ax,bx"), cmp:M("CMP ax,bx"),
+    jmp:M("JMP label"), bez:M("JE label"), call:M("CALL proc"), ret:M("RET"),
+    load:M("MOV ax,[bx]"), store:M("MOV [bx],ax"), os:M("INT 21h — DOS services"),
+    note:"Segmented 16-bit real mode. Destination is left operand. 8 GPRs (AX/BX/CX/DX/SI/DI/SP/BP). Segment registers (CS/DS/ES/SS). NEC V30 is 8086-compatible clone with minor differences. Used in IBM PC and NEC UltraLite."
+  },
+  {
+    arch:"x86 (386+, 32-bit)", yr:"1985", type:"cisc", era:"modern",
+    move:M("MOV eax,ebx"), imm:M("MOV eax,42"), add:M("ADD eax,ebx"), cmp:M("CMP eax,ebx"),
+    jmp:M("JMP label"), bez:M("JE label"), call:M("CALL proc"), ret:M("RET"),
+    load:M("MOV eax,[ebx]"), store:M("MOV [ebx],eax"), os:M("INT 80h — Linux syscall"),
+    note:"Flat 32-bit protected mode. Same mnemonic family as 16-bit. 8 GPRs (eax-edx, esi, edi, esp, ebp). Introduced virtual memory and protected mode segment descriptors. Foundation of all 32-bit PC software through early 2000s. NEC Versa uses 486SL variant."
+  },
+  {
+    arch:"x86-64 (AMD64 / Intel EM64T)", yr:"2003", type:"cisc", era:"modern",
+    move:M("MOV rax,rbx"), imm:M("MOV rax,42"), add:M("ADD rax,rbx"), cmp:M("CMP rax,rbx"),
+    jmp:M("JMP label"), bez:M("JE label"), call:M("CALL proc"), ret:M("RET"),
+    load:M("MOV rax,[rbx]"), store:M("MOV [rbx],rax"), os:M("SYSCALL"),
+    note:"16 GPRs (rax-r15). REX prefix extends opcodes to 64-bit. SYSCALL replaces INT 80h. SSE2 baseline. AVX/AVX-512 vector extensions. Developed by AMD (Opteron 2003); Intel adopted as EM64T. Dominant in desktop and server computing."
+  },
+  {
+    arch:"Motorola MC68000", yr:"1979", type:"cisc", era:"modern",
+    move:M("MOVE.W d0,d1"), imm:M("MOVE.W #42,d0"), add:M("ADD.W d1,d0"), cmp:M("CMP.W d1,d0"),
+    jmp:M("BRA label"), bez:M("BEQ label"), call:M("JSR proc"), ret:M("RTS"),
+    load:M("MOVE.W (a0),d0"), store:M("MOVE.W d0,(a0)"), os:M("TRAP #0 / dc.w $Axxx"),
+    note:"Separate data (d0-d7) and address (a0-a7) registers. .B/.W/.L size suffixes on all instructions. Big-endian. A-line opcodes ($Axxx) intercepted by Mac OS Toolbox. Mac 68k (1984-1994), Amiga, Atari ST, Sun-1, NeXT. Extremely clean and readable ISA."
+  },
+  {
+    arch:"Motorola MC68020 / 030 / 040", yr:"1984", type:"cisc", era:"modern",
+    move:M("MOVE.L d0,d1"), imm:M("MOVE.L #42,d0"), add:M("ADD.L d1,d0"), cmp:M("CMP.L d1,d0"),
+    jmp:M("BRA label"), bez:M("BEQ.L label"), call:M("JSR proc"), ret:M("RTS"),
+    load:M("MOVE.L (a0),d0"), store:M("MOVE.L d0,(a0)"), os:M("TRAP #0"),
+    note:"68000 superset with 32-bit addresses, scaled indexing, bitfield instructions, and coprocessor interface. Mac II / IIx used 68020; LC/Quadra used 68030/040. Mac OS 8 runs on 68040 or PowerPC with 68k emulator."
+  },
+  {
+    arch:"ARM (32-bit, ARMv4-v7)", yr:"1985", type:"risc", era:"modern",
+    move:M("MOV r0,r1"), imm:M("MOV r0,#42"), add:M("ADD r0,r1,r2"), cmp:M("CMP r0,r1"),
+    jmp:M("B label"), bez:M("BEQ label"), call:M("BL proc"), ret:M("BX lr"),
+    load:M("LDR r0,[r1]"), store:M("STR r0,[r1]"), os:M("SWI / SVC #0"),
+    note:"Every instruction optionally conditional (4-bit condition suffix). 16 GPRs. Link register lr (r14) stores return address. Thumb 16-bit compressed encoding. Originally Acorn RISC Machine for BBC Micro successor. Dominant in embedded and mobile."
+  },
+  {
+    arch:"AArch64 (ARMv8+)", yr:"2011", type:"risc", era:"modern",
+    move:M("MOV x0,x1"), imm:M("MOV x0,#42"), add:M("ADD x0,x1,x2"), cmp:M("CMP x0,x1"),
+    jmp:M("B label"), bez:M("CBZ x0,label"), call:M("BL proc"), ret:M("RET"),
+    load:M("LDR x0,[x1]"), store:M("STR x0,[x1]"), os:M("SVC #0"),
+    note:"32 GPRs (x0-x30). XZR/WZR zero register. CBZ/CBNZ branch-without-CMP. Link register x30. NEON/SVE vector. Dropped 32-bit per-instruction conditional execution. iPhone 5s (2013) first consumer AArch64. Apple Silicon (M1/M2/M3) uses this."
+  },
+  {
+    arch:"RISC-V RV32I / RV64I", yr:"2010 (open std)", type:"risc", era:"modern",
+    move:M("MV rd,rs  (pseudo: ADDI rd,rs,0)"), imm:M("LI rd,42  (pseudo)"),
+    add:M("ADD rd,rs1,rs2"), cmp:"— (comparison fused into branch ops)",
+    jmp:M("J label  (pseudo: JAL x0,label)"), bez:M("BEQ rs,x0,label"),
+    call:M("JAL ra,proc"), ret:M("RET  (pseudo: JALR x0,ra,0)"),
+    load:M("LW rd,0(rs) / LD rd,0(rs)"), store:M("SW rs2,0(rs1) / SD"),
+    os:M("ECALL"),
+    note:"Open royalty-free standard. x0 hardwired to zero. No dedicated CMP — branches include their own comparison. 32 GPRs. Modular: RV32I base + M (multiply) + F (float) + D (double) + C (compressed 16-bit). RISC-V International manages spec. Rapidly growing."
+  },
+  {
+    arch:"PowerPC 32-bit", yr:"1990", type:"risc", era:"modern",
+    move:M("MR r3,r4"), imm:M("LI r3,42"), add:M("ADD r3,r4,r5"), cmp:M("CMP cr0,r3,r4"),
+    jmp:M("B label"), bez:M("BEQ label"), call:M("BL proc"), ret:M("BLR"),
+    load:M("LWZ r3,0(r4)"), store:M("STW r3,0(r4)"), os:M("SC — syscall"),
+    note:"8 condition code registers (cr0-cr7). 32 GPRs. BLR = branch to link register (return). Apple PowerMac 1994-2005. IBM RS/6000. GameCube, Wii, Xbox 360 all used PPC variants. Optional: branch prediction hints in instruction encoding."
+  },
+  {
+    arch:"IBM Power ISA 64-bit (POWER9/10)", yr:"2000s", type:"risc", era:"modern",
+    move:M("MR r3,r4"), imm:M("LI r3,42"), add:M("ADD r3,r4,r5"), cmp:M("CMP cr0,r3,r4"),
+    jmp:M("B label"), bez:M("BEQ label"), call:M("BL proc"), ret:M("BLR"),
+    load:M("LD r3,0(r4)"), store:M("STD r3,0(r4)"), os:M("SC"),
+    note:"IBM mainframe and server line. VSX vector/scalar extensions. Little-endian mode supported. POWER10 (2021) adds MMA (matrix math accelerate) instructions. Runs Linux and AIX. OpenPOWER Foundation enables third-party implementations."
+  },
+  {
+    arch:"MIPS32 / MIPS64", yr:"1981", type:"risc", era:"modern",
+    move:M("MOVE $t0,$t1  (pseudo: ADD $t0,$zero,$t1)"), imm:M("LI $t0,42"),
+    add:M("ADD $t0,$t1,$t2"), cmp:"— (use BEQ/BNE/SLT directly)",
+    jmp:M("J label"), bez:M("BEQ $t0,$zero,label"), call:M("JAL proc"), ret:M("JR $ra"),
+    load:M("LW $t0,0($t1)"), store:M("SW $t0,0($t1)"), os:M("SYSCALL"),
+    note:"Branch delay slot — instruction after branch always executes before branch takes effect. $zero hardwired to zero. $ra = return address. SGI workstations, PlayStation 1/2, Nintendo 64, routers/switches. Imagination Technologies now licenses it."
+  },
+  {
+    arch:"SPARC v8 / v9", yr:"1987", type:"risc", era:"modern",
+    move:M("MOV %r1,%r2"), imm:M("MOV 42,%r1"), add:M("ADD %r1,%r2,%r3"),
+    cmp:M("CMP %r1,%r2"), jmp:M("BA label"), bez:M("BE / BRZ %r1,label"),
+    call:M("CALL proc"), ret:M("RETL — return from leaf"),
+    load:M("LD [%r1],%r2"), store:M("ST %r2,[%r1]"), os:M("ta 0 — trap always"),
+    note:"Register windows (SAVE/RESTORE rotate through 80 physical registers). Delayed branches. %g0 hardwired zero. v9 adds BRZ (branch if register zero — no CMP needed). Sun/Oracle workstations and servers. Some Oracle SPARC systems current."
+  },
+  {
+    arch:"IBM z/Architecture", yr:"2000", type:"cisc", era:"modern",
+    move:M("LGR r1,r2"), imm:M("LGHI r1,42"), add:M("AGR r1,r2"), cmp:M("CGR r1,r2"),
+    jmp:M("BC 15,label"), bez:M("BER — branch on equal"), call:M("BASR r14,r15"), ret:M("BCR 15,r14"),
+    load:M("LG r1,0(r2)"), store:M("STG r1,0(r2)"), os:M("SVC n"),
+    note:"Direct descendant of System/360 (1964) — 60+ years of binary compatibility. 16 GPRs. Variable-length instructions (2/4/6 bytes). Condition codes in PSW. Hundreds of specialized instructions for commercial data processing. Still dominant in banking and insurance."
+  },
+  {
+    arch:"IA-64 (Itanium)", yr:"2001", type:"vliw", era:"modern",
+    move:M("mov r1=r2"), imm:M("mov r1=42"), add:M("add r1=r2,r3"), cmp:M("cmp.eq p1,p2=r1,r2"),
+    jmp:M("br.few label"), bez:M("(p1) br.cond label"), call:M("br.call rp=proc"), ret:M("br.ret rp"),
+    load:M("ld4 r1=[r2]"), store:M("st4 [r2]=r1"), os:M("break.i 0x100000"),
+    note:"128 GPRs. 64 predicate registers for conditional execution. Compiler explicitly schedules 3 instructions per 128-bit bundle (EPIC architecture). Intel/HP joint design. Commercially failed against x86-64. Last Itanium shipped 2021."
+  },
+  {
+    arch:"DEC Alpha (AXP)", yr:"1992", type:"risc", era:"modern",
+    move:M("BIS r1,r1,r2  (OR with self)"), imm:M("LDA r1,42(r31)"),
+    add:M("ADDL r1,r2,r3"), cmp:M("CMPEQ r1,r2,r3 — result in register"),
+    jmp:M("BR r31,label"), bez:M("BEQ r1,label"), call:M("BSR r26,proc"), ret:M("RET r31,(r26)"),
+    load:M("LDL r1,0(r2)"), store:M("STL r1,0(r2)"), os:M("CALL_PAL n"),
+    note:"R31 hardwired zero. No byte/word memory access — minimum longword (32-bit). Compare stores result in a general register, not condition codes. PALcode (privileged architecture library) mediates OS calls. Fastest CPUs of early 1990s. Discontinued 2004."
+  },
+  {
+    arch:"AVR (ATmega / ATtiny)", yr:"1996", type:"risc", era:"modern",
+    move:M("MOV r0,r1"), imm:M("LDI r16,42"), add:M("ADD r0,r1"), cmp:M("CP r0,r1"),
+    jmp:M("JMP label"), bez:M("BREQ label"), call:M("CALL proc"), ret:M("RET"),
+    load:M("LD r0,X / Y / Z"), store:M("ST X,r0"), os:"— (bare metal only)",
+    note:"Harvard architecture (separate program and data memory). 32 registers but LDI (load immediate) only works on r16-r31. X/Y/Z 16-bit pointer register pairs for indirect addressing. Arduino platform. Still widely used in embedded. 8-bit."
+  },
+  {
+    arch:"PIC (Microchip 8-bit)", yr:"1976", type:"accum", era:"modern",
+    move:M("MOVF f,W"), imm:M("MOVLW 42"), add:M("ADDWF f,d"),
+    cmp:M("SUBWF f,W — compare by subtract"), jmp:M("GOTO label"),
+    bez:M("BTFSC/BTFSS + GOTO — bit test and skip"), call:M("CALL proc"), ret:M("RETURN"),
+    load:M("MOVF addr,W"), store:M("MOVWF addr"), os:"— (bare metal only)",
+    note:"W register is the working accumulator — virtually all operations pass through W. Destination bit d: 0=result to W, 1=result back to file register. Hardware call stack only 8 deep (some models). Billions shipped. Still dominant in low-cost embedded."
+  },
+  {
+    arch:"SuperH (SH-2 / SH-4)", yr:"1992", type:"risc", era:"modern",
+    move:M("MOV R0,R1"), imm:M("MOV #42,R0"), add:M("ADD R1,R0"), cmp:M("CMP/EQ R1,R0"),
+    jmp:M("BRA label"), bez:M("BT label — branch if T flag set"), call:M("BSR proc"), ret:M("RTS"),
+    load:M("MOV.L @R1,R0"), store:M("MOV.L R0,@R1"), os:M("TRAPA #n"),
+    note:"Fixed 16-bit instruction width. Branch delay slot (one instruction). R0 implicitly used in many indexed addressing modes. Sega Saturn (SH-2 dual CPU) and Dreamcast (SH-4 with FPU). Renesas produces SH variants for automotive ECUs today."
+  },
+  {
+    arch:"MSP430", yr:"1993", type:"risc", era:"modern",
+    move:M("MOV R4,R5"), imm:M("MOV #42,R4"), add:M("ADD R5,R4"), cmp:M("CMP R5,R4"),
+    jmp:M("JMP label"), bez:M("JEQ label"), call:M("CALL #proc"), ret:M("RET"),
+    load:M("MOV &addr,R4"), store:M("MOV R4,&addr"), os:"— (bare metal / RTOS)",
+    note:"R0=PC, R1=SP, R2=SR (status), R3=CG (constant generator). MOV is universal — serves as load, store, and register copy. Ultra-low-power Texas Instruments MCU. 16-bit. Used in wireless sensor nodes, medical devices, IoT."
+  },
+  {
+    arch:"Xtensa (ESP8266 / ESP32)", yr:"1997", type:"risc", era:"modern",
+    move:M("MOV a2,a3"), imm:M("MOVI a2,42"), add:M("ADD a2,a3,a4"), cmp:"— (use BEQZ etc.)",
+    jmp:M("J label"), bez:M("BEQZ a2,label"), call:M("CALL4 proc"), ret:M("RET.N"),
+    load:M("L32I a2,a3,0"), store:M("S32I a2,a3,0"), os:M("SYSCALL"),
+    note:"Configurable ISA — hardware vendors add custom instruction extensions. Register windows (like SPARC). ESP32 Wi-Fi/BT SoC ubiquitous in IoT. Espressif's ESP-IDF uses GCC with Xtensa backend. XCC commercial compiler also available."
+  },
+  {
+    arch:"PA-RISC 1.1 / 2.0", yr:"1986", type:"risc", era:"modern",
+    move:M("COPY r1,r2"), imm:M("LDI 42,r1"), add:M("ADD r1,r2,r3"),
+    cmp:M("COMB,= r1,r2,label — compare and branch"), jmp:M("B label"),
+    bez:M("COMB,= r1,r0,label"), call:M("BL proc,r2"), ret:M("BV 0(r2)"),
+    load:M("LDW 0(r1),r2"), store:M("STW r2,0(r1)"), os:M("BREAK 0,n"),
+    note:"Compare-and-branch fused in one instruction (unlike most RISC). Nullification: conditional delay slot suppression. HP-UX workstations and servers. Replaced by Itanium. 2.0 added 64-bit. Some PA-RISC HP-UX systems ran into the 2010s."
+  },
+  {
+    arch:"WebAssembly (Wasm)", yr:"2017", type:"virt", era:"modern",
+    move:M("local.get $n / local.set $n"), imm:M("i32.const 42"),
+    add:M("i32.add"), cmp:M("i32.eq — result on stack"),
+    jmp:M("br $label"), bez:M("br_if $label"), call:M("call $func"), ret:M("return"),
+    load:M("i32.load offset=0"), store:M("i32.store offset=0"), os:"— (host environment imports)",
+    note:"Stack machine, not register machine. Structured control flow only — no arbitrary goto possible. Runs in browsers (V8, SpiderMonkey) and server runtimes (WASI). Type-safe and sandboxed by design. Growing as universal portable compile target."
+  },
+  {
+    arch:"JVM bytecode", yr:"1995", type:"virt", era:"modern",
+    move:M("iload_n / istore_n — load/store local"), imm:M("bipush 42 / ldc"),
+    add:M("iadd"), cmp:M("if_icmpeq — compare and branch"),
+    jmp:M("goto offset"), bez:M("ifeq offset"), call:M("invokevirtual #ref"), ret:M("ireturn"),
+    load:M("getfield / aaload"), store:M("putfield / aastore"), os:"— (JNI for native calls)",
+    note:"Stack machine. Typed opcode prefixes: i=int, l=long, f=float, d=double, a=reference. Bytecode verified before execution. Targets: Java, Kotlin, Scala, Clojure, Groovy, 200+ languages. JIT-compiled at runtime by HotSpot, GraalVM, etc."
+  }
+];
+
+const tb = document.getElementById('tb');
+let activeEra = 'all';
+
+const typeLabel = { cisc:'CISC', risc:'RISC', accum:'ACCUM', plug:'PATCH', vliw:'VLIW', virt:'VIRTUAL' };
+
+function buildRows() {
+  rows.forEach(r => {
+    if (r.sec) {
+      const tr = document.createElement('tr');
+      tr.className = 'sec';
+      tr.dataset.era = r.era;
+      tr.innerHTML = `<td colspan="14">${r.sec}</td>`;
+      tb.appendChild(tr);
+      return;
+    }
+    const tr = document.createElement('tr');
+    tr.dataset.era = r.era;
+    tr.dataset.txt = [r.arch,r.yr,r.move,r.imm,r.add,r.cmp,r.jmp,r.bez,r.call,r.ret,r.load,r.store,r.os,r.note]
+      .join(' ').toLowerCase().replace(/<[^>]+>/g,'');
+    tr.innerHTML = `
+      <td><div class="arch">${r.arch}</div><div class="yr">${r.yr}</div></td>
+      <td><span class="tag t-${r.type}">${typeLabel[r.type]||r.type.toUpperCase()}</span></td>
+      <td>${r.move||U}</td>
+      <td>${r.imm||U}</td>
+      <td>${r.add||U}</td>
+      <td>${r.cmp||U}</td>
+      <td>${r.jmp||U}</td>
+      <td>${r.bez||U}</td>
+      <td>${r.call||U}</td>
+      <td>${r.ret||U}</td>
+      <td>${r.load||U}</td>
+      <td>${r.store||U}</td>
+      <td>${r.os||U}</td>
+      <td class="note">${r.note}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+function go() {
+  const q = document.getElementById('q').value.toLowerCase();
+  let vis = 0;
+  const kids = Array.from(tb.children);
+  kids.forEach(tr => {
+    if (tr.classList.contains('sec')) { tr.classList.remove('hidden'); return; }
+    const eraOk = activeEra === 'all' || tr.dataset.era === activeEra;
+    const txtOk = !q || tr.dataset.txt.includes(q);
+    tr.classList.toggle('hidden', !(eraOk && txtOk));
+    if (eraOk && txtOk) vis++;
+  });
+  kids.forEach((tr, i) => {
+    if (!tr.classList.contains('sec')) return;
+    let found = false;
+    for (let j = i+1; j < kids.length; j++) {
+      if (kids[j].classList.contains('sec')) break;
+      if (!kids[j].classList.contains('hidden')) { found = true; break; }
+    }
+    tr.classList.toggle('hidden', !found);
+  });
+  document.getElementById('cnt').textContent = `${vis} architecture${vis!==1?'s':''} shown`;
+}
+
+function filt(btn) {
+  activeEra = btn.dataset.f;
+  document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('on', b===btn));
+  go();
+}
+
+buildRows();
+go();
+</script>
+</body>
+</html>

@@ -1,0 +1,136 @@
+// probe_x86.t0
+// Hardware probe for x86 real mode
+// Targets: NEC V30 / 8086 / NEC UltraLite
+// Produces: CapRecord written to fixed memory address 0x0800
+//
+// This is the first program that runs on the target machine.
+// It must be expressible entirely in the 14-operation floor.
+// All BIOS calls are declared extern and implemented in assembly
+// in targets/v30/ or targets/i486/.
+
+const CAP_MAGIC:   u32 = 0x44454553; // 'SEED' little-endian
+const CAP_ADDR:    u16 = 0x0800;     // fixed address for capability record
+const CPU_V30:     u8  = 0x00;
+const CPU_8086:    u8  = 0x01;
+const FLAG_FLOPPY: u8  = 0x01;
+const FLAG_HDD:    u8  = 0x02;
+const FLAG_RAMDRV: u8  = 0x04;
+
+struct CapRecord {
+    magic:         u32,
+    cpu_family:    u8,
+    cpu_flags:     u8,
+    ram_kb:        u16,
+    storage_flags: u8,
+    storage_kb:    u16,
+    stage_flags:   u8,
+    reserved:      u8,
+}
+
+extern {
+    fn bios_mem_size()              -> u16;   // INT 12h: returns KB below 640K
+    fn bios_equip_flags()           -> u16;   // INT 11h: equipment word
+    fn bios_disk_reset(drive: u8)   -> u8;    // INT 13h AH=00: 0=present
+    fn bios_ramdrive_check()        -> u8;    // NEC-specific RAM drive check
+    fn bios_cpu_probe()             -> u8;    // PUSH SP trick: 0=V30, 1=8086
+    fn write_mem_u8(addr: u16, val: u8);
+    fn write_mem_u16(addr: u16, val: u16);
+    fn write_mem_u32(addr: u16, val: u32);
+}
+
+fn detect_cpu() -> u8 {
+    // V30 and 8086 differ in how PUSH SP behaves.
+    // 8086 pushes the value SP had before the push.
+    // V30 pushes the value SP has after the push.
+    // bios_cpu_probe() does the PUSH SP / POP AX trick in assembly
+    // and returns 0 for V30, 1 for 8086.
+    let result: u8 = bios_cpu_probe();
+    return result;
+}
+
+fn detect_ram() -> u16 {
+    let kb: u16 = bios_mem_size();
+    // INT 12h returns conventional memory in KB.
+    // Clamp at 640 — that is the real mode ceiling.
+    if kb > 640 {
+        return 640;
+    }
+    return kb;
+}
+
+fn detect_storage() -> u8 {
+    let mut result: u8 = 0x00;
+
+    // Check equipment word for floppy drives present
+    let equip: u16 = bios_equip_flags();
+    let floppy_bits: u16 = (equip >> 6) & 0x0003;
+    if floppy_bits > 0 {
+        result |= FLAG_FLOPPY;
+    }
+
+    // Probe for hard disk: reset drive 0x80
+    // If it succeeds (returns 0) a hard disk is present
+    let disk_status: u8 = bios_disk_reset(0x80);
+    if disk_status == 0 {
+        result |= FLAG_HDD;
+    }
+
+    // NEC UltraLite RAM drive check (NEC-specific BIOS call)
+    let ramdrive: u8 = bios_ramdrive_check();
+    if ramdrive != 0 {
+        result |= FLAG_RAMDRV;
+    }
+
+    return result;
+}
+
+fn storage_kb(storage_flags: u8) -> u16 {
+    // Conservative capacity estimate for capability record.
+    // RAM drive on UltraLite is 256KB or 512KB depending on card.
+    // We default to the smaller to be safe.
+    if (storage_flags & FLAG_RAMDRV) != 0 {
+        return 256;
+    }
+    if (storage_flags & FLAG_HDD) != 0 {
+        return 10240;  // assume 10MB minimum if HDD present
+    }
+    if (storage_flags & FLAG_FLOPPY) != 0 {
+        return 720;    // 720KB floppy as baseline
+    }
+    return 0;
+}
+
+fn write_cap_record(rec: CapRecord) {
+    // Write each field at its fixed offset into memory.
+    // offset_of() resolves to a compile-time integer constant.
+    // This avoids hand-tracking offsets that break when fields change.
+    let base: u16 = CAP_ADDR;
+    write_mem_u32(base + offset_of(CapRecord, magic),         rec.magic);
+    write_mem_u8 (base + offset_of(CapRecord, cpu_family),    rec.cpu_family);
+    write_mem_u8 (base + offset_of(CapRecord, cpu_flags),     rec.cpu_flags);
+    write_mem_u16(base + offset_of(CapRecord, ram_kb),        rec.ram_kb);
+    write_mem_u8 (base + offset_of(CapRecord, storage_flags), rec.storage_flags);
+    write_mem_u16(base + offset_of(CapRecord, storage_kb),    rec.storage_kb);
+    write_mem_u8 (base + offset_of(CapRecord, stage_flags),   rec.stage_flags);
+    write_mem_u8 (base + offset_of(CapRecord, reserved),      rec.reserved);
+}
+
+fn probe() {
+    let cpu:     u8  = detect_cpu();
+    let ram:     u16 = detect_ram();
+    let storage: u8  = detect_storage();
+    let skb:     u16 = storage_kb(storage);
+
+    let rec: CapRecord = CapRecord {
+        magic:         CAP_MAGIC,
+        cpu_family:    cpu,
+        cpu_flags:     0x00,
+        ram_kb:        ram,
+        storage_flags: storage,
+        storage_kb:    skb,
+        stage_flags:   0x00,
+        reserved:      0x00,
+    };
+
+    write_cap_record(rec);
+}

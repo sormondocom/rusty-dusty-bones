@@ -1,0 +1,596 @@
+// ir.t0
+// Intermediate representation emitter for the Tier 0 compiler.
+// Produces a flat array of typed IR instructions per function.
+// The code generators (targets/v30/, targets/i486/, targets/m68k/)
+// consume this IR and emit target assembly.
+//
+// Depends on: symbol_table.t0, parser.t0
+//
+// Design:
+// - Fixed-size instruction array per function (255 max)
+// - Fixed-size value table (255 values per function)
+// - Instructions reference values by u8 index
+// - Control flow via LABEL + JMP/BRCOND — no phi nodes at Tier 0
+// - SSA-lite: immutable values for expressions,
+//             frame slots (FRAME_ADDR + LOAD/STORE) for mutable locals
+// - Full u32 immediates stored in parallel IrImm array (avoids padding)
+
+// ── IR instruction kinds ──────────────────────────────────
+
+// Data movement
+const IR_LI:          u8 = 0x01;   // load immediate
+const IR_MOV:         u8 = 0x02;   // register copy
+const IR_LOAD:        u8 = 0x03;   // load from pointer
+const IR_STORE:       u8 = 0x04;   // store to pointer
+const IR_LOAD_FIELD:  u8 = 0x05;   // struct field load
+const IR_STORE_FIELD: u8 = 0x06;   // struct field store
+const IR_LOAD_IDX:    u8 = 0x07;   // array index load
+const IR_STORE_IDX:   u8 = 0x08;   // array index store
+const IR_FRAME_ADDR:  u8 = 0x09;   // address of local in stack frame
+const IR_ALLOCA:      u8 = 0x0A;   // stack allocation
+
+// Binary arithmetic and logic
+const IR_ADD:         u8 = 0x10;
+const IR_SUB:         u8 = 0x11;
+const IR_AND:         u8 = 0x12;
+const IR_OR:          u8 = 0x13;
+const IR_XOR:         u8 = 0x14;
+const IR_SHL:         u8 = 0x15;
+const IR_SHR:         u8 = 0x16;   // logical (unsigned) right shift
+const IR_SHRS:        u8 = 0x17;   // arithmetic (signed) right shift
+const IR_MUL:         u8 = 0x18;   // may be synthesized on V30
+const IR_DIV:         u8 = 0x19;
+const IR_MOD:         u8 = 0x1A;
+
+// Unary
+const IR_NEG:         u8 = 0x20;
+const IR_NOT:         u8 = 0x21;   // bitwise NOT (bool: XOR with 1)
+
+// Comparisons — always produce TY_BOOL (0 or 1)
+const IR_EQ:          u8 = 0x28;
+const IR_NEQ:         u8 = 0x29;
+const IR_LT:          u8 = 0x2A;   // signed
+const IR_LTE:         u8 = 0x2B;
+const IR_GT:          u8 = 0x2C;
+const IR_GTE:         u8 = 0x2D;
+const IR_LTU:         u8 = 0x2E;   // unsigned
+const IR_LTEU:        u8 = 0x2F;
+const IR_GTU:         u8 = 0x30;
+const IR_GTEU:        u8 = 0x31;
+
+// Type cast
+const IR_CAST:        u8 = 0x38;
+
+// Control flow
+const IR_LABEL:       u8 = 0x40;
+const IR_JMP:         u8 = 0x41;
+const IR_BRCOND:      u8 = 0x42;
+const IR_CALL:        u8 = 0x43;
+const IR_RET:         u8 = 0x44;
+const IR_RET_VOID:    u8 = 0x45;
+
+const IR_NOP:         u8 = 0x00;
+
+// ── Instruction encoding ──────────────────────────────────
+//
+// Kind    dst    a         b         c          type_id
+// ------  -----  --------  --------  ---------  -------
+// LI      result type_id  -         -           type_id   (imm in IrImm[idx])
+// MOV     result src_val  -         -           type_id
+// LOAD    result ptr_val  ptee_type -           ptee_type
+// STORE   -      ptr_val  val       -           -
+// LDF     result base_val off_lo    off_hi      field_type
+// STF     val    base_val off_lo    off_hi      -
+// FADDR   result off_lo   off_hi    ptr_kind    ptr_kind
+// ADD..   result lhs      rhs       -           type_id
+// NEG     result src      -         -           type_id
+// NOT     result src      -         -           type_id
+// CMP     result lhs      rhs       -           TY_BOOL
+// CAST    result src      tgt_type  -           tgt_type
+// LABEL   -      lbl_idx  -         -           -
+// JMP     -      lbl_idx  -         -           -
+// BRCOND  -      cond_val true_lbl  false_lbl   -
+// CALL    result fn_idx   arg_count arg_slot    ret_type
+// RET     -      val      -         -           -
+// RET_V   -      -        -         -           -
+
+const IR_VAL_NONE: u8 = 0xFF;
+
+struct IrInstr {
+    kind:    u8,
+    dst:     u8,
+    a:       u8,
+    b:       u8,
+    c:       u8,
+    type_id: u8,
+    _pad0:   u8,
+    _pad1:   u8,
+}
+
+struct IrImm {
+    lo: u16,
+    hi: u16,
+}
+
+struct IrValType {
+    type_id:      u8,
+    pointee_type: u8,
+}
+
+const IR_ARG_BUF_SIZE: u8  = 8;
+const IR_MAX_INSTRS:   u8  = 255;   // max instructions; valid indices 0..254
+const IR_MAX_LABELS:   u8  = 64;
+
+struct IrBlock {
+    instrs:          [IrInstr;   256],  // 256 slots; only 0..254 used (255 = sentinel)
+    imms:            [IrImm;     256],
+    val_types:       [IrValType; 256],
+    instr_count:     u8,
+    next_val:        u8,
+    label_count:     u8,
+    arg_buf:         [u8; 8],
+    arg_count:       u8,
+    loop_exit_label: u8,
+}
+
+fn ir_block_init(blk: *mut IrBlock) {
+    (*blk).instr_count      = 0;
+    (*blk).next_val         = 0;
+    (*blk).label_count      = 0;
+    (*blk).arg_count        = 0;
+    (*blk).loop_exit_label  = IR_VAL_NONE;
+}
+
+// ── Value allocation ──────────────────────────────────────
+
+fn ir_alloc_val(blk: *mut IrBlock, type_id: u8, pointee: u8) -> u8 {
+    if (*blk).next_val >= IR_MAX_INSTRS { return IR_VAL_NONE; }
+    let v: u8 = (*blk).next_val;
+    (*blk).val_types[v as u32].type_id      = type_id;
+    (*blk).val_types[v as u32].pointee_type = pointee;
+    (*blk).next_val += 1;
+    return v;
+}
+
+fn ir_alloc_label(blk: *mut IrBlock) -> u8 {
+    if (*blk).label_count >= IR_MAX_LABELS { return IR_VAL_NONE; }
+    let lbl: u8 = (*blk).label_count;
+    (*blk).label_count += 1;
+    return lbl;
+}
+
+// ── Raw instruction emission ──────────────────────────────
+
+fn emit_raw(blk: *mut IrBlock,
+            kind: u8, dst: u8, a: u8, b: u8, c: u8,
+            type_id: u8) -> u8 {
+    if (*blk).instr_count >= IR_MAX_INSTRS { return IR_VAL_NONE; }
+    let idx: u8 = (*blk).instr_count;
+    let instr: *mut IrInstr = &mut (*blk).instrs[idx as u32];
+    (*instr).kind    = kind;
+    (*instr).dst     = dst;
+    (*instr).a       = a;
+    (*instr).b       = b;
+    (*instr).c       = c;
+    (*instr).type_id = type_id;
+    (*instr)._pad0   = 0;
+    (*instr)._pad1   = 0;
+    (*blk).instr_count += 1;
+    return dst;
+}
+
+// ── Typed emission functions ──────────────────────────────
+
+fn emit_li(blk: *mut IrBlock, type_id: u8, value: u32) -> u8 {
+    let dst: u8 = ir_alloc_val(blk, type_id, TY_UNIT);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    let idx: u8 = (*blk).instr_count;
+    emit_raw(blk, IR_LI, dst, type_id, 0, 0, type_id);
+    (*blk).imms[idx as u32].lo = (value & 0xFFFF) as u16;
+    (*blk).imms[idx as u32].hi = (value >> 16) as u16;
+    return dst;
+}
+
+fn emit_mov(blk: *mut IrBlock, src: u8) -> u8 {
+    let type_id: u8 = (*blk).val_types[src as u32].type_id;
+    let pointee: u8 = (*blk).val_types[src as u32].pointee_type;
+    let dst: u8 = ir_alloc_val(blk, type_id, pointee);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    emit_raw(blk, IR_MOV, dst, src, 0, 0, type_id);
+    return dst;
+}
+
+fn emit_load(blk: *mut IrBlock, ptr_val: u8) -> u8 {
+    let pointee_type: u8 = (*blk).val_types[ptr_val as u32].pointee_type;
+    let dst: u8 = ir_alloc_val(blk, pointee_type, TY_UNIT);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    emit_raw(blk, IR_LOAD, dst, ptr_val, pointee_type, 0, pointee_type);
+    return dst;
+}
+
+fn emit_store(blk: *mut IrBlock, ptr_val: u8, val: u8) {
+    emit_raw(blk, IR_STORE, IR_VAL_NONE, ptr_val, val, 0, TY_UNIT);
+}
+
+fn emit_load_field(blk: *mut IrBlock,
+                   base_val: u8,
+                   field_offset: u16,
+                   result_type: u8,
+                   pointee: u8) -> u8 {
+    let dst: u8 = ir_alloc_val(blk, result_type, pointee);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    let off_lo: u8 = (field_offset & 0xFF) as u8;
+    let off_hi: u8 = (field_offset >> 8) as u8;
+    emit_raw(blk, IR_LOAD_FIELD, dst, base_val, off_lo, off_hi, result_type);
+    return dst;
+}
+
+fn emit_store_field(blk: *mut IrBlock,
+                    base_val: u8,
+                    field_offset: u16,
+                    val: u8) {
+    let off_lo: u8 = (field_offset & 0xFF) as u8;
+    let off_hi: u8 = (field_offset >> 8) as u8;
+    // Reuse dst field to carry the value index for STF
+    emit_raw(blk, IR_STORE_FIELD, val, base_val, off_lo, off_hi, TY_UNIT);
+}
+
+fn emit_frame_addr(blk: *mut IrBlock,
+                   frame_offset: u16,
+                   pointee_type: u8,
+                   ptr_kind: u8) -> u8 {
+    let dst: u8 = ir_alloc_val(blk, ptr_kind, pointee_type);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    let off_lo: u8 = (frame_offset & 0xFF) as u8;
+    let off_hi: u8 = (frame_offset >> 8) as u8;
+    emit_raw(blk, IR_FRAME_ADDR, dst, off_lo, off_hi, ptr_kind, ptr_kind);
+    return dst;
+}
+
+fn emit_binop(blk: *mut IrBlock,
+              kind: u8,
+              lhs: u8,
+              rhs: u8,
+              result_type: u8) -> u8 {
+    let dst: u8 = ir_alloc_val(blk, result_type, TY_UNIT);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    emit_raw(blk, kind, dst, lhs, rhs, 0, result_type);
+    return dst;
+}
+
+fn emit_unop(blk: *mut IrBlock, kind: u8, src: u8) -> u8 {
+    let type_id: u8 = (*blk).val_types[src as u32].type_id;
+    let dst: u8 = ir_alloc_val(blk, type_id, TY_UNIT);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    emit_raw(blk, kind, dst, src, 0, 0, type_id);
+    return dst;
+}
+
+fn emit_cast(blk: *mut IrBlock, src: u8, target_type: u8) -> u8 {
+    let dst: u8 = ir_alloc_val(blk, target_type, TY_UNIT);
+    if dst == IR_VAL_NONE { return IR_VAL_NONE; }
+    emit_raw(blk, IR_CAST, dst, src, target_type, 0, target_type);
+    return dst;
+}
+
+fn emit_label(blk: *mut IrBlock, label_idx: u8) {
+    emit_raw(blk, IR_LABEL, IR_VAL_NONE, label_idx, 0, 0, TY_UNIT);
+}
+
+fn emit_jmp(blk: *mut IrBlock, label_idx: u8) {
+    emit_raw(blk, IR_JMP, IR_VAL_NONE, label_idx, 0, 0, TY_UNIT);
+}
+
+fn emit_brcond(blk: *mut IrBlock, cond_val: u8, true_lbl: u8, false_lbl: u8) {
+    emit_raw(blk, IR_BRCOND, IR_VAL_NONE, cond_val, true_lbl, false_lbl, TY_UNIT);
+}
+
+fn emit_call(blk: *mut IrBlock,
+             fn_idx: u8,
+             args: *const u8,
+             arg_count: u8,
+             return_type: u8,
+             ret_pointee: u8) -> u8 {
+    let first_slot: u8 = (*blk).arg_count;
+    let mut i: u8 = 0;
+    loop {
+        if i >= arg_count { break; }
+        if (first_slot + i) >= IR_ARG_BUF_SIZE { break; }
+        (*blk).arg_buf[(first_slot + i) as u32] = args[i as u32];
+        i += 1;
+    }
+    (*blk).arg_count += arg_count;
+
+    let dst: u8 = if return_type == TY_UNIT {
+        IR_VAL_NONE
+    } else {
+        ir_alloc_val(blk, return_type, ret_pointee)
+    };
+
+    emit_raw(blk, IR_CALL, dst, fn_idx, arg_count, first_slot, return_type);
+    return dst;
+}
+
+fn emit_ret(blk: *mut IrBlock, val: u8) {
+    if val == IR_VAL_NONE {
+        emit_raw(blk, IR_RET_VOID, IR_VAL_NONE, 0, 0, 0, TY_UNIT);
+    } else {
+        emit_raw(blk, IR_RET, IR_VAL_NONE, val, 0, 0, TY_UNIT);
+    }
+}
+
+// ── Operator mapping helpers ──────────────────────────────
+
+fn type_is_signed(type_id: u8) -> bool {
+    if type_id == TY_I8  { return true; }
+    if type_id == TY_I16 { return true; }
+    if type_id == TY_I32 { return true; }
+    return false;
+}
+
+fn tok_to_cmp_ir(tok_kind: u8, is_signed: bool) -> u8 {
+    if tok_kind == TOK_EQEQ    { return IR_EQ;  }
+    if tok_kind == TOK_BANG_EQ { return IR_NEQ; }
+    if is_signed {
+        if tok_kind == TOK_LT   { return IR_LT;  }
+        if tok_kind == TOK_LTEQ { return IR_LTE; }
+        if tok_kind == TOK_GT   { return IR_GT;  }
+        if tok_kind == TOK_GTEQ { return IR_GTE; }
+    } else {
+        if tok_kind == TOK_LT   { return IR_LTU;  }
+        if tok_kind == TOK_LTEQ { return IR_LTEU; }
+        if tok_kind == TOK_GT   { return IR_GTU;  }
+        if tok_kind == TOK_GTEQ { return IR_GTEU; }
+    }
+    return IR_EQ;
+}
+
+fn tok_to_binop_ir(tok_kind: u8) -> u8 {
+    if tok_kind == TOK_PLUS    { return IR_ADD; }
+    if tok_kind == TOK_MINUS   { return IR_SUB; }
+    if tok_kind == TOK_STAR    { return IR_MUL; }
+    if tok_kind == TOK_SLASH   { return IR_DIV; }
+    if tok_kind == TOK_PERCENT { return IR_MOD; }
+    if tok_kind == TOK_AMP     { return IR_AND; }
+    if tok_kind == TOK_PIPE    { return IR_OR;  }
+    if tok_kind == TOK_CARET   { return IR_XOR; }
+    if tok_kind == TOK_LTLT    { return IR_SHL; }
+    if tok_kind == TOK_GTGT    { return IR_SHR; }
+    return IR_ADD;
+}
+
+// ── Parser-IR bridge functions ────────────────────────────
+// Called directly from parser.t0 at expression and statement
+// emission sites. Each corresponds to one semantic event.
+
+fn ir_emit_int_lit(blk: *mut IrBlock, value: u32, type_id: u8) -> u8 {
+    return emit_li(blk, type_id, value);
+}
+
+fn ir_emit_bool_lit(blk: *mut IrBlock, value: u8) -> u8 {
+    return emit_li(blk, TY_BOOL, value as u32);
+}
+
+fn ir_emit_local_load(blk: *mut IrBlock,
+                      frame_offset: u16,
+                      type_id: u8,
+                      pointee: u8) -> u8 {
+    let addr: u8 = emit_frame_addr(blk, frame_offset, type_id, TY_PTR_C);
+    let _ = pointee;
+    return emit_load(blk, addr);
+}
+
+fn ir_emit_local_store(blk: *mut IrBlock,
+                       frame_offset: u16,
+                       val: u8,
+                       type_id: u8) {
+    let addr: u8 = emit_frame_addr(blk, frame_offset, type_id, TY_PTR_M);
+    emit_store(blk, addr, val);
+}
+
+fn ir_emit_assign(blk: *mut IrBlock, frame_offset: u16,
+                  val: u8, type_id: u8) {
+    let addr: u8 = emit_frame_addr(blk, frame_offset, type_id, TY_PTR_M);
+    emit_store(blk, addr, val);
+}
+
+fn ir_emit_compound_assign(blk: *mut IrBlock,
+                            frame_offset: u16,
+                            op_tok: u8,
+                            rhs_val: u8,
+                            type_id: u8) {
+    let addr: u8 = emit_frame_addr(blk, frame_offset, type_id, TY_PTR_M);
+    let cur_val: u8 = emit_load(blk, addr);
+    let ir_kind: u8 = tok_to_binop_ir(op_tok);
+    let new_val: u8 = emit_binop(blk, ir_kind, cur_val, rhs_val, type_id);
+    emit_store(blk, addr, new_val);
+}
+
+fn ir_emit_const(blk: *mut IrBlock, value: u32, type_id: u8) -> u8 {
+    return emit_li(blk, type_id, value);
+}
+
+fn ir_emit_binop_tok(blk: *mut IrBlock,
+                     op_tok: u8,
+                     lhs_val: u8,
+                     rhs_val: u8,
+                     type_id: u8) -> u8 {
+    let is_cmp: bool =
+        (op_tok == TOK_EQEQ)    | (op_tok == TOK_BANG_EQ) |
+        (op_tok == TOK_LT)      | (op_tok == TOK_LTEQ)    |
+        (op_tok == TOK_GT)      | (op_tok == TOK_GTEQ);
+
+    if is_cmp {
+        let ir_kind: u8 = tok_to_cmp_ir(op_tok, type_is_signed(type_id));
+        return emit_binop(blk, ir_kind, lhs_val, rhs_val, TY_BOOL);
+    }
+
+    return emit_binop(blk, tok_to_binop_ir(op_tok), lhs_val, rhs_val, type_id);
+}
+
+fn ir_emit_field_load(blk: *mut IrBlock,
+                      obj_frame_offset: u16,
+                      field_byte_offset: u16,
+                      obj_type_id: u8,
+                      field_type_id: u8,
+                      field_pointee: u8) -> u8 {
+    let base_addr: u8 = emit_frame_addr(blk, obj_frame_offset,
+                                         obj_type_id, TY_PTR_C);
+    return emit_load_field(blk, base_addr, field_byte_offset,
+                            field_type_id, field_pointee);
+}
+
+fn ir_emit_deref_load(blk: *mut IrBlock, ptr_val: u8) -> u8 {
+    return emit_load(blk, ptr_val);
+}
+
+fn ir_emit_addr_of(blk: *mut IrBlock,
+                   frame_offset: u16,
+                   pointee_type: u8,
+                   is_mut: u8) -> u8 {
+    let ptr_kind: u8 = if is_mut == 1 { TY_PTR_M } else { TY_PTR_C };
+    return emit_frame_addr(blk, frame_offset, pointee_type, ptr_kind);
+}
+
+fn ir_emit_cast(blk: *mut IrBlock, src: u8, target_type: u8) -> u8 {
+    return emit_cast(blk, src, target_type);
+}
+
+fn ir_emit_return(blk: *mut IrBlock, val: u8) {
+    emit_ret(blk, val);
+}
+
+fn ir_emit_break(blk: *mut IrBlock) {
+    if (*blk).loop_exit_label != IR_VAL_NONE {
+        emit_jmp(blk, (*blk).loop_exit_label);
+    }
+}
+
+// ── Control flow helpers ──────────────────────────────────
+
+struct IfLabels {
+    true_lbl:  u8,
+    false_lbl: u8,
+    merge_lbl: u8,
+}
+
+fn ir_begin_if(blk: *mut IrBlock, cond_val: u8) -> IfLabels {
+    let true_lbl:  u8 = ir_alloc_label(blk);
+    let false_lbl: u8 = ir_alloc_label(blk);
+    let merge_lbl: u8 = ir_alloc_label(blk);
+    emit_brcond(blk, cond_val, true_lbl, false_lbl);
+    emit_label(blk, true_lbl);
+    let labels: IfLabels = IfLabels {
+        true_lbl: true_lbl, false_lbl: false_lbl, merge_lbl: merge_lbl,
+    };
+    return labels;
+}
+
+fn ir_begin_else(blk: *mut IrBlock, labels: IfLabels) -> IfLabels {
+    emit_jmp(blk, labels.merge_lbl);
+    emit_label(blk, labels.false_lbl);
+    return labels;
+}
+
+fn ir_end_if(blk: *mut IrBlock, labels: IfLabels) {
+    emit_jmp(blk, labels.merge_lbl);
+    emit_label(blk, labels.merge_lbl);
+}
+
+fn ir_end_if_no_else(blk: *mut IrBlock, labels: IfLabels) {
+    emit_jmp(blk, labels.merge_lbl);
+    emit_label(blk, labels.false_lbl);
+    emit_label(blk, labels.merge_lbl);
+}
+
+struct LoopLabels {
+    head_lbl:  u8,
+    exit_lbl:  u8,
+    prev_exit: u8,
+}
+
+fn ir_begin_loop(blk: *mut IrBlock) -> LoopLabels {
+    let head_lbl: u8 = ir_alloc_label(blk);
+    let exit_lbl: u8 = ir_alloc_label(blk);
+    let prev_exit: u8 = (*blk).loop_exit_label;
+    (*blk).loop_exit_label = exit_lbl;
+    emit_label(blk, head_lbl);
+    let labels: LoopLabels = LoopLabels {
+        head_lbl: head_lbl, exit_lbl: exit_lbl, prev_exit: prev_exit,
+    };
+    return labels;
+}
+
+fn ir_end_loop(blk: *mut IrBlock, labels: LoopLabels) {
+    emit_jmp(blk, labels.head_lbl);
+    emit_label(blk, labels.exit_lbl);
+    (*blk).loop_exit_label = labels.prev_exit;
+}
+
+// ── Function scope helpers ────────────────────────────────
+
+fn ir_begin_fn(blk: *mut IrBlock, fn_label: u8) {
+    ir_block_init(blk);
+    emit_label(blk, fn_label);
+}
+
+fn ir_end_fn(blk: *mut IrBlock) {
+    // Ensure last instruction is a return
+    if (*blk).instr_count > 0 {
+        let last: u8 = (*blk).instr_count - 1;
+        let last_kind: u8 = (*blk).instrs[last as u32].kind;
+        if (last_kind != IR_RET) & (last_kind != IR_RET_VOID) {
+            emit_ret(blk, IR_VAL_NONE);
+        }
+    } else {
+        emit_ret(blk, IR_VAL_NONE);
+    }
+}
+
+// ── IR debug dump ─────────────────────────────────────────
+// Writes a human-readable IR listing.
+// Each line: "  %dst = KIND  %a, %b, %c  ; type\n"
+// Output goes to a fixed-size caller-supplied buffer.
+// Returns the number of bytes written.
+
+extern {
+    fn write_str(buf: *mut u8, buf_len: u16,
+                 s: *const u8, s_len: u8) -> u16;
+    fn write_u8_hex(buf: *mut u8, buf_len: u16, val: u8) -> u16;
+    fn write_u32_dec(buf: *mut u8, buf_len: u16, val: u32) -> u16;
+}
+
+fn ir_kind_short_name(kind: u8, dst: *mut u8) {
+    // Writes null-terminated 2–8 char name into dst (at least 9 bytes)
+    if kind == IR_LI          { mem_copy(dst, &[0x4C,0x49,0x00][0],                              3); return; }
+    if kind == IR_MOV         { mem_copy(dst, &[0x4D,0x4F,0x56,0x00][0],                         4); return; }
+    if kind == IR_LOAD        { mem_copy(dst, &[0x4C,0x44,0x00][0],                              3); return; }
+    if kind == IR_STORE       { mem_copy(dst, &[0x53,0x54,0x00][0],                              3); return; }
+    if kind == IR_LOAD_FIELD  { mem_copy(dst, &[0x4C,0x44,0x46,0x00][0],                         4); return; }
+    if kind == IR_STORE_FIELD { mem_copy(dst, &[0x53,0x54,0x46,0x00][0],                         4); return; }
+    if kind == IR_FRAME_ADDR  { mem_copy(dst, &[0x46,0x41,0x44,0x44,0x52,0x00][0],               6); return; }
+    if kind == IR_ADD         { mem_copy(dst, &[0x41,0x44,0x44,0x00][0],                         4); return; }
+    if kind == IR_SUB         { mem_copy(dst, &[0x53,0x55,0x42,0x00][0],                         4); return; }
+    if kind == IR_AND         { mem_copy(dst, &[0x41,0x4E,0x44,0x00][0],                         4); return; }
+    if kind == IR_OR          { mem_copy(dst, &[0x4F,0x52,0x00][0],                              3); return; }
+    if kind == IR_XOR         { mem_copy(dst, &[0x58,0x4F,0x52,0x00][0],                         4); return; }
+    if kind == IR_SHL         { mem_copy(dst, &[0x53,0x48,0x4C,0x00][0],                         4); return; }
+    if kind == IR_SHR         { mem_copy(dst, &[0x53,0x48,0x52,0x00][0],                         4); return; }
+    if kind == IR_MUL         { mem_copy(dst, &[0x4D,0x55,0x4C,0x00][0],                         4); return; }
+    if kind == IR_NEG         { mem_copy(dst, &[0x4E,0x45,0x47,0x00][0],                         4); return; }
+    if kind == IR_NOT         { mem_copy(dst, &[0x4E,0x4F,0x54,0x00][0],                         4); return; }
+    if kind == IR_EQ          { mem_copy(dst, &[0x45,0x51,0x00][0],                              3); return; }
+    if kind == IR_NEQ         { mem_copy(dst, &[0x4E,0x45,0x51,0x00][0],                         4); return; }
+    if kind == IR_LT          { mem_copy(dst, &[0x4C,0x54,0x00][0],                              3); return; }
+    if kind == IR_GT          { mem_copy(dst, &[0x47,0x54,0x00][0],                              3); return; }
+    if kind == IR_LTU         { mem_copy(dst, &[0x4C,0x54,0x55,0x00][0],                         4); return; }
+    if kind == IR_GTU         { mem_copy(dst, &[0x47,0x54,0x55,0x00][0],                         4); return; }
+    if kind == IR_CAST        { mem_copy(dst, &[0x43,0x41,0x53,0x54,0x00][0],                    5); return; }
+    if kind == IR_LABEL       { mem_copy(dst, &[0x4C,0x42,0x4C,0x00][0],                         4); return; }
+    if kind == IR_JMP         { mem_copy(dst, &[0x4A,0x4D,0x50,0x00][0],                         4); return; }
+    if kind == IR_BRCOND      { mem_copy(dst, &[0x42,0x52,0x43,0x4F,0x4E,0x44,0x00][0],          7); return; }
+    if kind == IR_CALL        { mem_copy(dst, &[0x43,0x41,0x4C,0x4C,0x00][0],                    5); return; }
+    if kind == IR_RET         { mem_copy(dst, &[0x52,0x45,0x54,0x00][0],                         4); return; }
+    if kind == IR_RET_VOID    { mem_copy(dst, &[0x52,0x45,0x54,0x56,0x00][0],                    5); return; }
+    mem_copy(dst, &[0x4E,0x4F,0x50,0x00][0], 4);   // NOP
+}

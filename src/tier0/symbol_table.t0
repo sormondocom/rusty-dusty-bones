@@ -1,0 +1,334 @@
+// symbol_table.t0
+// The compiler's symbol table — written in Tier 0 itself.
+// This file will eventually be compiled by the seed binary
+// to produce the next stage of the compiler.
+//
+// Design constraints:
+// - No heap allocation. All storage is in fixed-size arrays.
+// - Linear search throughout — fast enough at this scale.
+// - Every bound is a compile-time constant.
+// - Total static allocation: ~43KB (fits in 640KB real mode).
+
+// ── Capacity constants ────────────────────────────────────
+
+const MAX_IDENT_LEN: u8  = 32;
+const MAX_FUNCTIONS: u8  = 64;
+const MAX_STRUCTS:   u8  = 32;
+const MAX_ENUMS:     u8  = 32;
+const MAX_FIELDS:    u8  = 16;
+const MAX_PARAMS:    u8  = 8;
+const MAX_LOCALS:    u8  = 32;
+const MAX_CONSTS:    u8  = 64;
+
+// ── TypeIds ───────────────────────────────────────────────
+// TypeId fits in a u8.
+// Primitive types have fixed IDs.
+// Struct types occupy 0x10..0x2F (index = TypeId - TY_STRUCT0).
+// Enum types occupy  0x30..0x4F (index = TypeId - TY_ENUM0).
+// Array types occupy 0x50..0x5F (index = TypeId - TY_ARRAY0).
+
+const TY_UNIT:    u8 = 0x00;
+const TY_BOOL:    u8 = 0x01;
+const TY_U8:      u8 = 0x02;
+const TY_I8:      u8 = 0x03;
+const TY_U16:     u8 = 0x04;
+const TY_I16:     u8 = 0x05;
+const TY_U32:     u8 = 0x06;
+const TY_I32:     u8 = 0x07;
+const TY_PTR_C:   u8 = 0x08;   // *const T
+const TY_PTR_M:   u8 = 0x09;   // *mut T
+const TY_STRUCT0: u8 = 0x10;   // first struct TypeId
+const TY_ENUM0:   u8 = 0x30;   // first enum TypeId
+const TY_ARRAY0:  u8 = 0x50;   // first array TypeId
+
+// Sentinel: "not found" return value from lookup functions.
+// Safe because valid indices are always < 64.
+const NOT_FOUND: u8 = 0xFF;
+
+// ── Name storage ──────────────────────────────────────────
+// Names are fixed-length null-terminated byte arrays.
+// We never allocate strings — all names live in these arrays.
+
+struct Name {
+    bytes: [u8; 32],
+}
+
+fn name_eq(a: *const Name, b: *const Name) -> bool {
+    let mut idx: u8 = 0;
+    loop {
+        let ab: u8 = (*a).bytes[idx as u32];
+        let bb: u8 = (*b).bytes[idx as u32];
+        if ab != bb {
+            return false;
+        }
+        if ab == 0 {
+            return true;   // both null-terminated at same position
+        }
+        idx = idx + 1;
+        if idx >= MAX_IDENT_LEN {
+            return true;   // hit max length, treat as equal
+        }
+    }
+}
+
+// ── Field and variant entries ─────────────────────────────
+
+struct FieldEntry {
+    name:         Name,
+    type_id:      u8,
+    pointee_type: u8,   // only valid when type_id is TY_PTR_C or TY_PTR_M
+    byte_offset:  u16,
+}
+
+struct VariantEntry {
+    name:         Name,
+    discriminant: u8,
+    payload_type: u8,   // TY_UNIT if no payload
+}
+
+// ── Struct and enum entries ───────────────────────────────
+
+struct StructEntry {
+    name:        Name,
+    field_count: u8,
+    fields:      [FieldEntry; 16],
+    total_size:  u16,
+}
+
+struct EnumEntry {
+    name:          Name,
+    variant_count: u8,
+    variants:      [VariantEntry; 16],
+    payload_size:  u8,   // byte size of largest payload variant
+}
+
+// ── Function entry ────────────────────────────────────────
+
+struct ParamEntry {
+    name:         Name,
+    type_id:      u8,
+    pointee_type: u8,
+}
+
+struct FnEntry {
+    name:        Name,
+    param_count: u8,
+    params:      [ParamEntry; 8],
+    return_type: u8,
+    ret_pointee: u8,
+    ir_label:    u16,   // index into IR label table
+    is_extern:   u8,    // 1 = declared extern, body elsewhere
+}
+
+// ── Local variable entry ──────────────────────────────────
+
+struct LocalEntry {
+    name:         Name,
+    type_id:      u8,
+    pointee_type: u8,
+    frame_offset: u16,  // byte offset from frame base pointer
+    is_mut:       u8,
+}
+
+// ── Constant entry ────────────────────────────────────────
+
+struct ConstEntry {
+    name:    Name,
+    type_id: u8,
+    value:   u32,
+}
+
+// ── The symbol table ──────────────────────────────────────
+// One global instance. No heap — all storage here.
+
+struct SymbolTable {
+    fn_count:     u8,
+    struct_count: u8,
+    enum_count:   u8,
+    const_count:  u8,
+    local_count:  u8,
+
+    fns:      [FnEntry;     64],
+    structs:  [StructEntry; 32],
+    enums:    [EnumEntry;   32],
+    consts:   [ConstEntry;  64],
+    locals:   [LocalEntry;  32],
+
+    // Current function scope tracking
+    frame_size:  u16,   // grows as locals are added; read by code generator
+    current_fn:  u8,    // index of function being compiled, or NOT_FOUND
+}
+
+// ── Lookup functions ──────────────────────────────────────
+// All return NOT_FOUND (0xFF) if the name is not in the table.
+
+fn lookup_fn(st: *const SymbolTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*st).fn_count { return NOT_FOUND; }
+        let entry_name: *const Name = &(*st).fns[i as u32].name;
+        if name_eq(name, entry_name) { return i; }
+        i = i + 1;
+    }
+}
+
+fn lookup_struct(st: *const SymbolTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*st).struct_count { return NOT_FOUND; }
+        let entry_name: *const Name = &(*st).structs[i as u32].name;
+        if name_eq(name, entry_name) { return i; }
+        i = i + 1;
+    }
+}
+
+fn lookup_enum(st: *const SymbolTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*st).enum_count { return NOT_FOUND; }
+        let entry_name: *const Name = &(*st).enums[i as u32].name;
+        if name_eq(name, entry_name) { return i; }
+        i = i + 1;
+    }
+}
+
+fn lookup_local(st: *const SymbolTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*st).local_count { return NOT_FOUND; }
+        let entry_name: *const Name = &(*st).locals[i as u32].name;
+        if name_eq(name, entry_name) { return i; }
+        i = i + 1;
+    }
+}
+
+fn lookup_const(st: *const SymbolTable, name: *const Name) -> u8 {
+    let mut i: u8 = 0;
+    loop {
+        if i >= (*st).const_count { return NOT_FOUND; }
+        let entry_name: *const Name = &(*st).consts[i as u32].name;
+        if name_eq(name, entry_name) { return i; }
+        i = i + 1;
+    }
+}
+
+// ── Insertion functions ───────────────────────────────────
+// Returns the index of the new entry, or NOT_FOUND if full.
+// Caller populates the entry after insert.
+
+fn insert_fn(st: *mut SymbolTable) -> u8 {
+    if (*st).fn_count >= MAX_FUNCTIONS { return NOT_FOUND; }
+    let idx: u8 = (*st).fn_count;
+    (*st).fn_count += 1;
+    return idx;
+}
+
+fn insert_struct(st: *mut SymbolTable) -> u8 {
+    if (*st).struct_count >= MAX_STRUCTS { return NOT_FOUND; }
+    let idx: u8 = (*st).struct_count;
+    (*st).struct_count += 1;
+    return idx;
+}
+
+fn insert_enum(st: *mut SymbolTable) -> u8 {
+    if (*st).enum_count >= MAX_ENUMS { return NOT_FOUND; }
+    let idx: u8 = (*st).enum_count;
+    (*st).enum_count += 1;
+    return idx;
+}
+
+fn insert_const(st: *mut SymbolTable) -> u8 {
+    if (*st).const_count >= MAX_CONSTS { return NOT_FOUND; }
+    let idx: u8 = (*st).const_count;
+    (*st).const_count += 1;
+    return idx;
+}
+
+fn insert_local(st: *mut SymbolTable, size: u16) -> u8 {
+    if (*st).local_count >= MAX_LOCALS { return NOT_FOUND; }
+    let idx: u8 = (*st).local_count;
+    (*st).local_count += 1;
+    // Track frame growth so code generator knows stack depth.
+    // The code generator reads frame_size to emit the function prologue.
+    (*st).frame_size += size;
+    return idx;
+}
+
+// ── Frame management ──────────────────────────────────────
+
+fn begin_fn_scope(st: *mut SymbolTable, fn_idx: u8) {
+    (*st).local_count = 0;
+    (*st).frame_size  = 0;
+    (*st).current_fn  = fn_idx;
+}
+
+fn end_fn_scope(st: *mut SymbolTable) {
+    (*st).local_count = 0;
+    (*st).frame_size  = 0;
+    (*st).current_fn  = NOT_FOUND;
+}
+
+// ── Type sizing ───────────────────────────────────────────
+// Returns the size in bytes of a type on the current target.
+// pointer_width: 2 for real mode (V30), 4 for 32-bit flat (486+, 68k).
+
+fn type_size(st: *const SymbolTable,
+             type_id: u8,
+             pointer_width: u8) -> u16 {
+    if type_id == TY_UNIT  { return 0; }
+    if type_id == TY_BOOL  { return 1; }
+    if type_id == TY_U8    { return 1; }
+    if type_id == TY_I8    { return 1; }
+    if type_id == TY_U16   { return 2; }
+    if type_id == TY_I16   { return 2; }
+    if type_id == TY_U32   { return 4; }
+    if type_id == TY_I32   { return 4; }
+    if type_id == TY_PTR_C { return pointer_width as u16; }
+    if type_id == TY_PTR_M { return pointer_width as u16; }
+
+    // Struct type: index = TypeId - TY_STRUCT0
+    if type_id >= TY_STRUCT0 {
+        if type_id < TY_ENUM0 {
+            let idx: u8 = type_id - TY_STRUCT0;
+            return (*st).structs[idx as u32].total_size;
+        }
+    }
+
+    // Enum type: 1 byte discriminant + payload
+    if type_id >= TY_ENUM0 {
+        if type_id < TY_ARRAY0 {
+            let idx: u8 = type_id - TY_ENUM0;
+            let payload: u8 = (*st).enums[idx as u32].payload_size;
+            return 1 + (payload as u16);
+        }
+    }
+
+    // Unknown type — return 0, let caller handle error
+    return 0;
+}
+
+// ── TypeId construction helpers ───────────────────────────
+
+fn struct_type_id(struct_idx: u8) -> u8 {
+    return TY_STRUCT0 + struct_idx;
+}
+
+fn enum_type_id(enum_idx: u8) -> u8 {
+    return TY_ENUM0 + enum_idx;
+}
+
+fn is_integer_type(type_id: u8) -> bool {
+    if type_id == TY_U8  { return true; }
+    if type_id == TY_I8  { return true; }
+    if type_id == TY_U16 { return true; }
+    if type_id == TY_I16 { return true; }
+    if type_id == TY_U32 { return true; }
+    if type_id == TY_I32 { return true; }
+    return false;
+}
+
+fn is_pointer_type(type_id: u8) -> bool {
+    if type_id == TY_PTR_C { return true; }
+    if type_id == TY_PTR_M { return true; }
+    return false;
+}
